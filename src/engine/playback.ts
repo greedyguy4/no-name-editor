@@ -1,0 +1,314 @@
+import { Compositor } from '../render/compositor';
+import { buildLayers, isActive, type Provider, type SourceInfo } from '../render/layers';
+import { store } from '../core/store';
+import type { Clip } from '../core/types';
+import { valueAt, srcTimeAt, clipEnd, hexToRgb } from '../core/clipmath';
+import { clamp } from '../core/ease';
+import { mediaRT } from '../media/media';
+
+interface MediaEl {
+  clip: string; media: string; kind: 'video' | 'audio';
+  el: HTMLVideoElement | HTMLAudioElement;
+  gain?: GainNode; node?: MediaElementAudioSourceNode;
+  dirty: boolean; frames: number; lastT: number; used: number; w: number; h: number;
+}
+
+/** Live preview: owns the GPU compositor, the <video>/<audio> elements and the playback clock. */
+export class Engine implements Provider {
+  readonly comp: Compositor;
+  private els = new Map<string, MediaEl>();
+  private host: HTMLDivElement;
+  private ctx: AudioContext | null = null;
+  playing = false;
+  private startWall = 0; private startTime = 0;
+  private raf = 0; private renderQueued = false; private seekToken = 0;
+  private sizeKey = '';
+  private box: { w: number; h: number } | undefined;
+  private adapt = 1;            // automatic preview-resolution scale while playing
+  private lastDraw = 0; private ema = 0; private drawn = 0;
+  onPlayState: (p: boolean) => void = () => {};
+  onError: (m: string) => void = () => {};
+  frameMs = 0;
+
+  constructor(readonly canvas: HTMLCanvasElement) {
+    this.comp = new Compositor(canvas, { float: false });
+    this.host = document.createElement('div');
+    this.host.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;overflow:hidden;opacity:0.01;pointer-events:none;z-index:-1';
+    document.body.appendChild(this.host);
+    store.on(c => {
+      if (c === 'project' || c === 'ui' || c === 'media') this.requestRender();
+      else if (c === 'time' && !this.playing) this.requestRender();
+    });
+    this.applySize();
+  }
+
+  // ------------------------------------------------------------------ sizing
+  applySize(box?: { w: number; h: number }) {
+    if (box) this.box = box; else box = this.box;
+    const p = store.project; const s = store.settings.previewRes;
+    let long = s > 0 ? s : 1280;
+    if (s === 0 && box) {
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const fit = Math.min(box.w / p.w, box.h / p.h) * dpr;
+      long = Math.min(1280, Math.max(360, Math.round(Math.max(p.w, p.h) * fit)));
+    }
+    if (this.playing) long *= this.adapt;
+    const k = Math.min(1, long / Math.max(p.w, p.h));
+    const w = Math.max(2, Math.round(p.w * k)), h = Math.max(2, Math.round(p.h * k));
+    const key = `${w}x${h}`;
+    if (key !== this.sizeKey) { this.sizeKey = key; this.comp.setSize(w, h); this.requestRender(); }
+  }
+
+  // ---------------------------------------------------------------- provider
+  media(clip: Clip): SourceInfo | null {
+    const rt = mediaRT.get(clip.media ?? ''); if (!rt) return null;
+    const key = 'c:' + clip.id;
+    const has = this.comp.hasTexture(key);
+    if (clip.kind === 'image') {
+      if (has) return { src: null, w: rt.ref.w, h: rt.ref.h };
+      return rt.bitmap ? { src: rt.bitmap, w: rt.bitmap.width, h: rt.bitmap.height } : null;
+    }
+    const me = this.els.get(clip.id);
+    if (!me || me.kind !== 'video') return has ? { src: null, w: rt.ref.w, h: rt.ref.h } : null;
+    const v = me.el as HTMLVideoElement;
+    const ready = v.readyState >= 2 && v.videoWidth > 0;
+    if (ready && (me.dirty || !has)) { me.dirty = false; me.w = v.videoWidth; me.h = v.videoHeight; return { src: v, w: v.videoWidth, h: v.videoHeight }; }
+    if (has) return { src: null, w: me.w || rt.ref.w, h: me.h || rt.ref.h };
+    return null;
+  }
+  has(key: string) { return this.comp.hasTexture(key); }
+  lut(id: string) { return mediaRT.get(id)?.lut ?? null; }
+
+  // ------------------------------------------------------------ element pool
+  private ensureEl(c: Clip): MediaEl | null {
+    let me = this.els.get(c.id);
+    const rt = mediaRT.get(c.media ?? ''); if (!rt) return null;
+    if (me && me.media !== c.media) { this.release(me); me = undefined; }
+    if (!me) {
+      const kind = c.kind === 'video' ? 'video' : 'audio';
+      const el = document.createElement(kind) as HTMLVideoElement | HTMLAudioElement;
+      el.preload = 'auto'; (el as HTMLVideoElement).playsInline = true;
+      el.src = rt.url;
+      this.host.appendChild(el);
+      const m: MediaEl = { clip: c.id, media: c.media!, kind, el, dirty: true, frames: -1, lastT: -1, used: performance.now(), w: 0, h: 0 };
+      el.addEventListener('seeked', () => { m.dirty = true; });
+      el.addEventListener('loadeddata', () => { m.dirty = true; this.requestRender(); });
+      el.addEventListener('error', () => this.onError(`Couldn't play ${rt.ref.name}`));
+      this.els.set(c.id, m); me = m;
+      if (this.ctx) this.attachAudio(me);
+    }
+    me.used = performance.now();
+    return me;
+  }
+
+  private attachAudio(me: MediaEl) {
+    if (!this.ctx || me.node) return;
+    try {
+      me.node = this.ctx.createMediaElementSource(me.el);
+      me.gain = this.ctx.createGain();
+      me.node.connect(me.gain).connect(this.ctx.destination);
+      // In Chromium the element's own volume still scales the signal that enters the graph,
+      // so it must stay at 1. Loudness is controlled by the gain node only.
+      me.el.volume = 1;
+    } catch { /* already attached */ }
+  }
+
+  private release(me: MediaEl) {
+    try { me.el.pause(); me.el.removeAttribute('src'); me.el.load(); } catch { /* ignore */ }
+    me.node?.disconnect(); me.gain?.disconnect();
+    me.el.remove(); this.els.delete(me.clip);
+    this.comp.dropTexture('c:' + me.clip);
+  }
+
+  private gc(activeIds: Set<string>) {
+    const now = performance.now();
+    for (const me of [...this.els.values()]) {
+      if (activeIds.has(me.clip)) continue;
+      if (now - me.used > 3500 || !store.clip(me.clip)) this.release(me);
+    }
+    if (this.els.size > 10) {
+      const idle = [...this.els.values()].filter(m => !activeIds.has(m.clip)).sort((a, b) => a.used - b.used);
+      while (this.els.size > 10 && idle.length) this.release(idle.shift()!);
+    }
+  }
+
+  // ------------------------------------------------------------------- sync
+  private audioGain(c: Clip, lt: number): number {
+    const tr = store.track(c.track);
+    if (c.mute || tr?.mute) return 0;
+    let g = valueAt(c, 'vol', clamp(lt, 0, c.dur));
+    if (c.fadeIn && c.fadeIn > 0) g *= clamp(lt / c.fadeIn, 0, 1);
+    if (c.fadeOut && c.fadeOut > 0) g *= clamp((c.dur - lt) / c.fadeOut, 0, 1);
+    return g;
+  }
+
+  /** Make sure every media element is positioned for time t. Returns elements that are still seeking. */
+  private sync(t: number, playing: boolean): MediaEl[] {
+    const p = store.project; const seeking: MediaEl[] = [];
+    const active = new Set<string>();
+    for (const id in p.clips) {
+      const c = p.clips[id];
+      if (c.kind !== 'video' && c.kind !== 'audio') continue;
+      const tr = store.track(c.track); if (!tr || (tr.kind === 'v' && tr.hide)) continue;
+      const pre = c.trans?.dur ?? 0;
+      const on = c.kind === 'audio' ? (t >= c.start && t < clipEnd(c)) : isActive(c, t);
+      const soon = playing && !on && c.start > t && c.start - pre - t < 1.6;
+      if (!on && !soon) continue;
+      const me = this.ensureEl(c); if (!me) continue;
+      active.add(c.id);
+      const lt = t - c.start;
+      const rt = mediaRT.get(c.media!)!;
+      const want = clamp(srcTimeAt(c, Math.max(lt, soon ? -pre : lt)), 0, Math.max(0, rt.ref.dur - 0.04));
+      const el = me.el;
+      const frozen = lt < 0 && c.src === 0 && !c.trans; void frozen;
+      if (!on) {                                   // pre-roll: park at the first frame
+        if (!el.paused) el.pause();
+        if (Math.abs(el.currentTime - want) > 0.08) el.currentTime = want;
+        continue;
+      }
+      if (playing) {
+        const rate = clamp(valueAt(c, 'spd', clamp(lt, 0, c.dur)), 0.0625, 16);
+        if (Math.abs(el.playbackRate - rate) > 0.005) el.playbackRate = rate;
+        const atStartFrozen = lt < 0 && want <= 0.001;
+        if (atStartFrozen) { if (!el.paused) el.pause(); if (el.currentTime > 0.05) el.currentTime = 0; }
+        else {
+          const drift = el.currentTime - want;
+          if (Math.abs(drift) > 0.22 || (el.paused && Math.abs(drift) > 0.05)) el.currentTime = want;
+          if (el.paused && el.readyState >= 2) void el.play().catch(() => { /* needs gesture */ });
+          else if (el.paused) void el.play().catch(() => { /* ignore */ });
+        }
+        if (me.kind === 'video') {
+          const v = el as HTMLVideoElement;
+          const q = v.getVideoPlaybackQuality?.();
+          const fr = q ? q.totalVideoFrames : -1;
+          if (fr < 0 ? v.currentTime !== me.lastT : fr !== me.frames) me.dirty = true;
+          me.frames = fr; me.lastT = v.currentTime;
+        }
+      } else {
+        if (!el.paused) el.pause();
+        if (Math.abs(el.currentTime - want) > 0.5 / Math.max(1, rt.ref.fps || 30)) { el.currentTime = want; }
+        if (el.seeking) seeking.push(me);
+      }
+      if (me.gain && this.ctx) {
+        const g = playing ? this.audioGain(c, lt) : 0;
+        me.gain.gain.setTargetAtTime(g, this.ctx.currentTime, 0.012);
+      } else if (!me.gain) {
+        (el as HTMLMediaElement).volume = playing ? clamp(this.audioGain(c, lt), 0, 1) : 0;
+      }
+    }
+    // pause + silence everything that isn't active
+    for (const me of this.els.values()) {
+      if (active.has(me.clip)) continue;
+      if (!me.el.paused) me.el.pause();
+      if (me.gain && this.ctx) me.gain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.01);
+    }
+    this.gc(active);
+    return seeking;
+  }
+
+  // ----------------------------------------------------------------- drawing
+  draw(t: number) {
+    const t0 = performance.now();
+    const p = store.project;
+    const [r, g, b] = hexToRgb(p.bg);
+    const layers = buildLayers(p, t, this);
+    this.comp.render(layers, [r, g, b], p.w, p.h);
+    this.frameMs = performance.now() - t0;
+  }
+
+  requestRender() {
+    if (this.renderQueued || this.playing) return;
+    this.renderQueued = true;
+    requestAnimationFrame(() => { this.renderQueued = false; void this.renderPaused(); });
+  }
+
+  /** Render the current time while paused – waits for any seeking video elements first. */
+  async renderPaused() {
+    const token = ++this.seekToken;
+    const t = store.time;
+    const seeking = this.sync(t, false);
+    this.draw(t);
+    if (!seeking.length) return;
+    await Promise.race([
+      Promise.all(seeking.map(me => new Promise<void>(res => {
+        if (!me.el.seeking) return res();
+        me.el.addEventListener('seeked', () => res(), { once: true });
+      }))),
+      new Promise(res => setTimeout(res, 450)),
+    ]);
+    if (token !== this.seekToken || this.playing) return;
+    for (const me of seeking) me.dirty = true;
+    this.draw(t);
+  }
+
+  // --------------------------------------------------------------- transport
+  private async ensureAudio() {
+    if (!this.ctx) {
+      try { this.ctx = new AudioContext({ latencyHint: 'interactive' }); } catch { this.ctx = null; }
+      if (this.ctx) for (const me of this.els.values()) this.attachAudio(me);
+    }
+    if (this.ctx && this.ctx.state !== 'running') { try { await this.ctx.resume(); } catch { /* ignore */ } }
+  }
+
+  async play() {
+    if (this.playing) return;
+    const end = store.duration; if (end <= 0) return;
+    if (store.time >= end - 0.02) store.setTime(0);
+    await this.ensureAudio();
+    this.playing = true; this.seekToken++;
+    if (this.adapt < 1) this.applySize();
+    this.startWall = performance.now(); this.startTime = store.time;
+    store.playing = true; this.onPlayState(true); store.emit('ui');
+    this.lastDraw = 0; this.ema = 0; this.drawn = 0;
+    const tick = (now: number) => {
+      if (!this.playing) return;
+      // Draw at the project frame rate, not at the screen refresh rate: a 60 Hz screen
+      // would otherwise upload and composite every frame twice for a 30 fps project.
+      const interval = 1000 / clamp(store.project.fps || 30, 12, 60);
+      if (this.lastDraw && now - this.lastDraw < interval * 0.82) { this.raf = requestAnimationFrame(tick); return; }
+      let t = this.startTime + (now - this.startWall) / 1000;
+      const dur = store.duration;
+      if (t >= dur) {
+        if (store.settings.loop && dur > 0) { t = 0; this.startTime = 0; this.startWall = now; for (const me of this.els.values()) me.el.pause(); }
+        else { store.setTime(dur); this.pause(); this.renderQueued = false; this.requestRender(); return; }
+      }
+      store.time = t; store.emit('time');
+      this.sync(t, true);
+      this.draw(t);
+      // If the machine can't keep up, lower the preview resolution until it can.
+      // (Export is never affected; it always renders at full quality.)
+      if (this.lastDraw) {
+        const dt = now - this.lastDraw; this.ema = this.ema ? this.ema * 0.9 + dt * 0.1 : dt;
+        if (++this.drawn % 45 === 0 && this.ema > interval * 1.35 && this.adapt > 0.34 && store.settings.previewRes === 0) {
+          this.adapt = Math.max(0.34, this.adapt * 0.75); this.ema = interval; this.applySize();
+        }
+      }
+      this.lastDraw = now;
+      this.raf = requestAnimationFrame(tick);
+    };
+    this.raf = requestAnimationFrame(tick);
+  }
+
+  pause() {
+    if (!this.playing) return;
+    this.playing = false; store.playing = false; cancelAnimationFrame(this.raf);
+    if (this.adapt < 1) this.applySize();
+    this.onPlayState(false); store.emit('ui');
+    this.requestRender();
+  }
+  toggle() { if (this.playing) this.pause(); else void this.play(); }
+
+  seek(t: number) {
+    t = clamp(t, 0, Math.max(store.duration, 0) + 0.0001);
+    if (this.playing) { this.startWall = performance.now(); this.startTime = t; }
+    store.time = t; store.emit('time');
+    if (!this.playing) this.requestRender();
+  }
+  step(frames: number) { this.pause(); this.seek(Math.round(store.time * store.project.fps) / store.project.fps + frames / store.project.fps); }
+
+  dispose() {
+    this.pause();
+    for (const me of [...this.els.values()]) this.release(me);
+    this.host.remove(); this.comp.dispose(); void this.ctx?.close();
+  }
+}

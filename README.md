@@ -1,0 +1,122 @@
+# No name editor
+
+A video editor with keyframes and motion graphics, colour grading, one-tap short-form tools and a Simple / Pro switch.
+Built with Tauri 2 (Rust shell) and a TypeScript web UI. One code base for Windows now and Android later.
+
+## Run it in a browser first (fastest check)
+
+    npm install
+    npm run dev
+
+Open http://127.0.0.1:1420/ in Chrome or Edge. Everything works there except saving straight to disk, which
+falls back to a download.
+
+## Build the Windows app
+
+You need these once:
+
+1. Node.js 20 or newer: https://nodejs.org
+2. Rust: https://rustup.rs (pick the default MSVC toolchain)
+3. Visual Studio 2022 Build Tools with the "Desktop development with C++" workload
+   (https://visualstudio.microsoft.com/visual-cpp-build-tools/)
+4. WebView2 runtime. Windows 10 and 11 already have it.
+
+Then, in this folder:
+
+    npm install
+    npm run tauri dev       # opens the app in a window for testing
+    npm run tauri build     # makes the installers
+
+The build takes a few minutes the first time. Results:
+
+- `src-tauri/target/release/bundle/nsis/No name editor_0.1.0_x64-setup.exe` (installer)
+- `src-tauri/target/release/bundle/msi/No name editor_0.1.0_x64_en-US.msi` (installer)
+- `src-tauri/target/release/no-name-editor.exe` (the bare app, no installer)
+
+### Build the APK without installing anything (easiest)
+
+1. Make a free account at github.com and create a new empty repository (private is fine).
+2. Upload the contents of this folder to it, including the hidden `.github` folder
+   (on the repo page: Add file > Upload files, then drag everything in. Easier: install GitHub Desktop and publish the folder).
+3. Open the repository's Actions tab, pick "Build installers" on the left and press Run workflow.
+4. After 15 to 25 minutes open the finished run and download `no-name-editor-android-apk` (and
+   `no-name-editor-windows`) from Artifacts. Unzip, send the .apk to your phone and open it
+   (allow "install unknown apps" when asked).
+
+### Build without installing anything
+
+Put this folder in a GitHub repository, open the Actions tab, choose "Build installers" and press Run workflow.
+When it finishes, download the Windows installer (and the Android APK) from the run's Artifacts.
+
+## Build the Android APK
+
+You need these once (on Windows, macOS or Linux):
+
+1. Android Studio: https://developer.android.com/studio
+   In Settings > Languages & Frameworks > Android SDK > SDK Tools, tick "NDK (Side by side)" and
+   "Android SDK Command-line Tools", then Apply.
+2. JDK 17 (the one bundled with Android Studio is fine).
+3. Environment variables:
+   - `JAVA_HOME` = your JDK 17 folder
+   - `ANDROID_HOME` = the Android SDK folder (Windows: `%LOCALAPPDATA%\Android\Sdk`)
+   - `NDK_HOME` = `%ANDROID_HOME%\ndk\<the version folder inside it>`
+4. Rust Android targets:
+
+        rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+
+5. Windows only: turn on Developer Mode (Settings > System > For developers) so the build can create symlinks.
+
+Then:
+
+    npm install
+    # the Android project is already generated in src-tauri/gen/android, so no init step is needed
+    npm run tauri android dev           # run on a connected phone (USB debugging on) or an emulator
+    npm run tauri android build -- --apk --debug --target aarch64
+
+That last command gives a debug-signed APK you can install straight away:
+
+    src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+
+Copy it to the phone and open it, or run `adb install <that file>`. `--target aarch64` covers almost every phone
+made in the last several years; leave it out to build all four architectures.
+
+### A release APK you can share
+
+    npm run tauri android build -- --apk
+
+This produces an unsigned APK that phones refuse to install. Sign it once with your own key:
+
+    keytool -genkeypair -v -keystore my-release.jks -keyalg RSA -keysize 2048 -validity 10000 -alias nne
+    zipalign -p -f 4 app-universal-release-unsigned.apk aligned.apk
+    apksigner sign --ks my-release.jks --out No-name-editor.apk aligned.apk
+
+`zipalign` and `apksigner` live in `%ANDROID_HOME%\build-tools\<version>\`. Keep `my-release.jks` safe: updates
+must be signed with the same key. For the Play Store use `--aab` instead of `--apk`.
+
+## Use your own icon
+
+`app-icon.png` is a plain placeholder. Replace it with your logo (a square PNG, 1024 x 1024) and run:
+
+    npm run tauri icon app-icon.png
+
+## Project layout
+
+    src/core      project data model, undo, store, catalog of looks / effects / overlays / templates
+    src/render    WebGL2 compositor (grading, blend modes, effects, generated overlays)
+    src/media     import, thumbnails, waveforms, beat detection, synthesised sounds
+    src/engine    playback, audio mixing, export (H.264 / VP9 to MP4 or WebM)
+    src/ui        panels: library, preview, inspector, timeline, dialogs, files
+    src-tauri     Tauri shell (Rust), permissions in capabilities/default.json
+    dev           browser test harness (not part of the app build)
+
+## Known limits
+
+- Imported media is referenced, not copied. After reopening a project (or after the browser autosave restores one)
+  use Relink media to point it at the files again.
+- No reverse playback, masks, track mattes or curves yet. No HDR handling.
+- Captions come from a script or SRT file you provide; there is no speech recognition.
+- Video decoding and encoding use the system WebView's WebCodecs. Windows 10/11 and Android 10 or newer with an
+  up-to-date Android System WebView are the targets. Export speed on phones depends on the hardware encoder.
+- Not yet tested on a real Windows install or an Android phone: the Rust shell compiles and the web app was tested
+  in headless Chromium, but the installers, the Android build and saving an exported video on Android still need a
+  first run on real devices.
