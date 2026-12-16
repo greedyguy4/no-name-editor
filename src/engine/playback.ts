@@ -2,7 +2,7 @@ import { Compositor } from '../render/compositor';
 import { buildLayers, isActive, type Provider, type SourceInfo } from '../render/layers';
 import { store } from '../core/store';
 import type { Clip } from '../core/types';
-import { valueAt, srcTimeAt, clipEnd, hexToRgb } from '../core/clipmath';
+import { valueAt, srcTimeAt, clipEnd, hexToRgb, hasKeys } from '../core/clipmath';
 import { clamp } from '../core/ease';
 import { mediaRT } from '../media/media';
 
@@ -11,6 +11,7 @@ interface MediaEl {
   el: HTMLVideoElement | HTMLAudioElement;
   gain?: GainNode; node?: MediaElementAudioSourceNode;
   dirty: boolean; frames: number; lastT: number; used: number; w: number; h: number;
+  seekAt?: number;
 }
 
 /** Live preview: owns the GPU compositor, the <video>/<audio> elements and the playback clock. */
@@ -25,6 +26,9 @@ export class Engine implements Provider {
   private sizeKey = '';
   private box: { w: number; h: number } | undefined;
   private adapt = 1;            // automatic preview-resolution scale while playing
+  private tLast = 0;
+  private pvLong = 1280;                       // long side of the preview in pixels
+  private scratch = new Map<string, HTMLCanvasElement>();
   private lastDraw = 0; private ema = 0; private drawn = 0;
   onPlayState: (p: boolean) => void = () => {};
   onError: (m: string) => void = () => {};
@@ -53,6 +57,7 @@ export class Engine implements Provider {
       long = Math.min(1280, Math.max(360, Math.round(Math.max(p.w, p.h) * fit)));
     }
     if (this.playing) long *= this.adapt;
+    this.pvLong = long;
     const k = Math.min(1, long / Math.max(p.w, p.h));
     const w = Math.max(2, Math.round(p.w * k)), h = Math.max(2, Math.round(p.h * k));
     const key = `${w}x${h}`;
@@ -72,7 +77,21 @@ export class Engine implements Provider {
     if (!me || me.kind !== 'video') return has ? { src: null, w: rt.ref.w, h: rt.ref.h } : null;
     const v = me.el as HTMLVideoElement;
     const ready = v.readyState >= 2 && v.videoWidth > 0;
-    if (ready && (me.dirty || !has)) { me.dirty = false; me.w = v.videoWidth; me.h = v.videoHeight; return { src: v, w: v.videoWidth, h: v.videoHeight }; }
+    if (ready && (me.dirty || !has)) {
+      me.dirty = false; const vw = v.videoWidth, vh = v.videoHeight;
+      // Don't push more pixels to the GPU than the preview can show: a 4K frame is cut down to the
+      // preview size first (a cheap GPU copy), which makes a big difference on laptops and phones.
+      const want = Math.max(640, this.pvLong), longSide = Math.max(vw, vh);
+      if (longSide > want * 1.15) {
+        const k = want / longSide, w = Math.round(vw * k), h = Math.round(vh * k);
+        let cv = this.scratch.get(clip.id);
+        if (!cv) { cv = document.createElement('canvas'); this.scratch.set(clip.id, cv); }
+        if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+        cv.getContext('2d', { alpha: false })!.drawImage(v, 0, 0, w, h);
+        me.w = w; me.h = h; return { src: cv, w, h };
+      }
+      me.w = vw; me.h = vh; return { src: v, w: vw, h: vh };
+    }
     if (has) return { src: null, w: me.w || rt.ref.w, h: me.h || rt.ref.h };
     return null;
   }
@@ -116,7 +135,7 @@ export class Engine implements Provider {
   private release(me: MediaEl) {
     try { me.el.pause(); me.el.removeAttribute('src'); me.el.load(); } catch { /* ignore */ }
     me.node?.disconnect(); me.gain?.disconnect();
-    me.el.remove(); this.els.delete(me.clip);
+    me.el.remove(); this.els.delete(me.clip); this.scratch.delete(me.clip);
     this.comp.dropTexture('c:' + me.clip);
   }
 
@@ -140,6 +159,29 @@ export class Engine implements Provider {
     if (c.fadeIn && c.fadeIn > 0) g *= clamp(lt / c.fadeIn, 0, 1);
     if (c.fadeOut && c.fadeOut > 0) g *= clamp((c.dur - lt) / c.fadeOut, 0, 1);
     return g;
+  }
+
+  /**
+   * Timeline time according to the media that is actually playing. Following the media (instead of
+   * forcing it to follow the wall clock) means a slow frame makes playback slow down smoothly rather
+   * than triggering seeks, and sound and picture can never drift apart.
+   */
+  private mediaTime(wallT: number): number | null {
+    const p = store.project; let best: number | null = null; let bestVideo = false;
+    for (const id in p.clips) {
+      const c = p.clips[id];
+      if (c.kind !== 'video' && c.kind !== 'audio') continue;
+      if (hasKeys(c, 'spd')) continue;
+      const me = this.els.get(c.id); if (!me) continue;
+      const el = me.el;
+      if (el.paused || el.seeking || el.readyState < 3 || el.currentTime <= 0) continue;
+      const rate = c.p.spd ?? 1; if (Math.abs(el.playbackRate - rate) > 0.01) continue;
+      const tt = c.start + (el.currentTime - c.src) / rate;
+      if (tt < c.start || tt >= clipEnd(c) || Math.abs(tt - wallT) > 0.4) continue;
+      const isV = me.kind === 'video';
+      if (best === null || (isV && !bestVideo)) { best = tt; bestVideo = isV; }
+    }
+    return best;
   }
 
   /** Make sure every media element is positioned for time t. Returns elements that are still seeking. */
@@ -173,7 +215,10 @@ export class Engine implements Provider {
         if (atStartFrozen) { if (!el.paused) el.pause(); if (el.currentTime > 0.05) el.currentTime = 0; }
         else {
           const drift = el.currentTime - want;
-          if (Math.abs(drift) > 0.22 || (el.paused && Math.abs(drift) > 0.05)) el.currentTime = want;
+          // Seeking a playing video is expensive (it re-decodes from the previous keyframe), so only do it
+          // when really needed, never while a seek is running, and at most about once a second.
+          const stale = performance.now() - (me.seekAt ?? 0) > 800;
+          if (!el.seeking && stale && (Math.abs(drift) > 0.4 || (el.paused && Math.abs(drift) > 0.05))) { el.currentTime = want; me.seekAt = performance.now(); }
           if (el.paused && el.readyState >= 2) void el.play().catch(() => { /* needs gesture */ });
           else if (el.paused) void el.play().catch(() => { /* ignore */ });
         }
@@ -259,7 +304,7 @@ export class Engine implements Provider {
     if (this.adapt < 1) this.applySize();
     this.startWall = performance.now(); this.startTime = store.time;
     store.playing = true; this.onPlayState(true); store.emit('ui');
-    this.lastDraw = 0; this.ema = 0; this.drawn = 0;
+    this.lastDraw = 0; this.ema = 0; this.drawn = 0; this.tLast = store.time;
     const tick = (now: number) => {
       if (!this.playing) return;
       // Draw at the project frame rate, not at the screen refresh rate: a 60 Hz screen
@@ -267,6 +312,9 @@ export class Engine implements Provider {
       const interval = 1000 / clamp(store.project.fps || 30, 12, 60);
       if (this.lastDraw && now - this.lastDraw < interval * 0.82) { this.raf = requestAnimationFrame(tick); return; }
       let t = this.startTime + (now - this.startWall) / 1000;
+      const mt = this.mediaTime(t);
+      if (mt !== null) { t = Math.max(this.tLast, mt); this.startTime = t; this.startWall = now; }
+      this.tLast = t;
       const dur = store.duration;
       if (t >= dur) {
         if (store.settings.loop && dur > 0) { t = 0; this.startTime = 0; this.startWall = now; for (const me of this.els.values()) me.el.pause(); }

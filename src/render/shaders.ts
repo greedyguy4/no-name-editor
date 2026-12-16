@@ -274,12 +274,12 @@ export const GEN_FRAG: Record<string, string> = {
     float fl = floor(uTime*uP.y*12.);
     vec2 g = vec2(uv.x*asp, uv.y)*45.; vec2 id = floor(g);
     float r = hash21(id+fl*13.7);
-    float speck = step(1.-.025*uP.x, r) * smoothstep(.4,.0, length(fract(g)-.5+(hash22(id+fl)-.5)*.5));
+    float speck = step(1.-.06*uP.x, r) * smoothstep(.55,.0, length(fract(g)-.5+(hash22(id+fl)-.5)*.5));
     float s = hash11(fl+uSeed); float lx = hash11(s*91.7);
-    float line = step(.8, s)*smoothstep(.0016,0.,abs(uv.x-lx + (noise(vec2(uv.y*30.,s*9.))-.5)*.004))*step(uv.y, .25+.75*hash11(s*13.));
+    float line = step(.6, s)*smoothstep(.0016,0.,abs(uv.x-lx + (noise(vec2(uv.y*30.,s*9.))-.5)*.004))*step(uv.y, .25+.75*hash11(s*13.));
     float h2 = hash11(fl*1.7+uSeed+9.); vec2 hp = vec2(hash11(h2*7.), hash11(h2*3.));
     float hair = step(.75,h2)*smoothstep(.0035,0.,abs(sin(((uv.x-hp.x)*asp*7.+(uv.y-hp.y)*5.)*3.)*.05-(uv.y-hp.y)*.4)-.0)*smoothstep(.22,.0,length((uv-hp)*vec2(asp,1.)));
-    float a = clamp(speck + line*.55 + hair*.5, 0., 1.)*clamp(uP.x*1.4,0.,1.);
+    float a = clamp(speck + line*.8 + hair*.7, 0., 1.)*clamp(uP.x*1.4,0.,1.);
     return vec4(vec3(a), a);
   }`,
   grain: `vec4 gen(vec2 uv, vec2 q, float asp){
@@ -370,10 +370,10 @@ export const GEN_FRAG: Record<string, string> = {
       float gx = p.x*(70.+fl*40.); float id = floor(gx); float fx = fract(gx);
       float speed = (1.6+hash11(id+fl*50.)*1.6)*uP.y*(1.+fl*.4);
       float ph = fract(p.y*(.9+fl*.5) - uTime*speed + hash11(id*3.1+fl)*10.);
-      float streak = smoothstep(.16, 0., ph)*smoothstep(0.,.02,ph);
-      float line = smoothstep(.09,.0,abs(fx-.5));
+      float streak = smoothstep(.26, 0., ph)*smoothstep(0.,.02,ph);
+      float line = smoothstep(.24,.0,abs(fx-.5));
       float keep = step(1.-.5*uP.x, hash11(id*7.1+fl));
-      a += streak*line*keep*(.5-fl*.15);
+      a += streak*line*keep*(.95-fl*.25);
     }
     a = clamp(a,0.,1.); return vec4(vec3(.8,.9,1.)*a, a);
   }`,

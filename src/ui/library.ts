@@ -178,10 +178,18 @@ export class Library {
     }
     this.body.replaceChildren(...frag);
   }
+  /** Move the playhead onto the clip when it isn't visible there, so the change can be seen straight away. */
+  private reveal(id: string, at?: (c: import('../core/types').Clip) => number) {
+    const c = store.clip(id); if (!c) return;
+    const pre = c.trans?.dur ?? 0;
+    if (!at && store.time >= c.start - pre && store.time < c.start + c.dur) return;
+    store.setTime(Math.max(0, at ? at(c) : c.start + Math.min(c.dur / 2, 1)));
+  }
   applyFx(id: string) {
     const ids = store.sel.filter(i => store.clip(i) && store.clip(i)!.kind !== 'audio');
     if (!ids.length) { toast('Select a clip first, or drop the effect onto one', 'info'); return; }
     for (const i of ids) store.addFx(i, id);
+    this.reveal(ids[0]);
   }
 
   // ------------------------------------------------------------------ Looks
@@ -208,6 +216,7 @@ export class Library {
       return;
     }
     for (const i of ids) store.edit(i, c => { if (id) { c.look = id; c.p.look = 1; delete c.kf.look; } else delete c.look; });
+    this.reveal(ids[0]);
   }
   private importLut() {
     const inp = h('input', { type: 'file', accept: '.cube', onchange: async () => {
@@ -243,6 +252,8 @@ export class Library {
       const dur = slot === 'trans' ? 0.5 : Math.min(0.6, c.dur / 2);
       if (slot === 'in') c.animIn = { type: id, dur }; else if (slot === 'out') c.animOut = { type: id, dur }; else c.trans = { type: id, dur: Math.min(dur, 1.2) };
     });
+    // show the animation or transition at its most visible moment
+    this.reveal(ids[0], c => slot === 'in' ? c.start + (c.animIn?.dur ?? 0.3) * 0.4 : slot === 'out' ? c.start + c.dur - (c.animOut?.dur ?? 0.3) * 0.6 : c.start - (c.trans?.dur ?? 0.5) * 0.5);
   }
 
   // ----------------------------------------------------------------- Sounds

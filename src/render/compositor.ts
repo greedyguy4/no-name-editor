@@ -172,7 +172,8 @@ export class Compositor {
     e.stamp = this.frame;
     gl.bindTexture(gl.TEXTURE_2D, e.t);
     if (L.src) {
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      // video frames are opaque, so skip the premultiply step for them
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, !(typeof HTMLVideoElement !== 'undefined' && L.src instanceof HTMLVideoElement));
       if (e.w !== L.w || e.h !== L.h) {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, L.src);
         e.w = L.w; e.h = L.h;
