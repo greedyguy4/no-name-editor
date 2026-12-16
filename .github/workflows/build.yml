@@ -41,10 +41,13 @@ jobs:
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
       - uses: swatinem/rust-cache@v2
         with: { workspaces: src-tauri }
-      - uses: android-actions/setup-android@v3
-      - name: Install NDK
+      - name: Install NDK (the runner already ships the Android SDK)
         run: |
-          sdkmanager --install "ndk;${NDK_VERSION}"
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKM="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" --install "ndk;${NDK_VERSION}"
+          echo "ANDROID_HOME=${ANDROID_HOME}" >> "$GITHUB_ENV"
           echo "NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
       - run: npm ci
       - name: Create the Android project (skipped when src-tauri/gen/android is committed)
