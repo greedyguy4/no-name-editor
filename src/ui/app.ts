@@ -5,9 +5,9 @@ import { Library, type Payload } from './library';
 import { Inspector } from './inspector';
 import { Timeline } from './timeline';
 import { Preview } from './preview';
-import { openExport, openRelink, openShortcuts, openCanvas, openCaptions, offlineMedia } from './dialogs';
+import { openExport, openRelink, openShortcuts, openCanvas, openCaptions, offlineMedia, openAbout } from './dialogs';
 import { saveProject, openProject, newProjectFile, restoreSession, afterLoad } from './files';
-import { mediaRT } from '../media/media';
+import { mediaRT, proxySummary, onProxyChange } from '../media/media';
 
 const TL_KEY = 'nne.tlheight';
 
@@ -74,14 +74,27 @@ export class App {
         'sep',
         { label: 'Canvas & project settings…', icon: 'gear', onclick: () => openCanvas() },
         { label: 'Keyboard shortcuts', icon: 'menu', onclick: () => openShortcuts() },
+        { label: 'About and diagnostics…', icon: 'gear', onclick: () => openAbout(this.engine) },
       ]);
     } });
     const seg = h('div', { class: 'seg', title: 'Simple shows the essentials. Pro shows every control: keyframe easing, colour wheels, LUTs, masks and blend modes.' },
       ...(['simple', 'pro'] as const).map(m => { const b = h('button', { type: 'button', onclick: () => store.set('mode', m) }, m === 'simple' ? 'Simple' : 'Pro'); b.dataset.mode = m; this.modeBtns.push(b); return b; }));
     return h('header', { class: 'topbar' },
       h('div', { class: 'logo' }, 'No name editor'),
-      file, this.nameIn, h('span', { class: 'grow' }), seg,
+      file, this.nameIn, h('span', { class: 'grow' }), this.proxyChip(), seg,
       btn('Export', { icon: 'download', class: 'primary', title: 'Export video (Ctrl+E)', onclick: () => openExport(() => this.engine.pause()) }));
+  }
+
+  /** Small status shown while smooth-preview copies of heavy clips are being made in the background. */
+  private proxyChip(): HTMLElement {
+    const chip = h('button', { type: 'button', class: 'chip proxy-chip', style: 'display:none', title: 'Making small copies of big clips so the preview plays smoothly. You can keep editing; export always uses the originals.', onclick: () => openAbout(this.engine) });
+    const paint = () => {
+      const s = proxySummary();
+      if (!s.active) { chip.style.display = 'none'; return; }
+      chip.style.display = ''; chip.textContent = `Preparing smooth preview ${Math.round(s.progress * 100)}%`;
+    };
+    onProxyChange(paint);
+    return chip;
   }
 
   private syncMode() {

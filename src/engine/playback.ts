@@ -4,14 +4,15 @@ import { store } from '../core/store';
 import type { Clip } from '../core/types';
 import { valueAt, srcTimeAt, clipEnd, hexToRgb, hasKeys } from '../core/clipmath';
 import { clamp } from '../core/ease';
-import { mediaRT } from '../media/media';
+import { mediaRT, onProxyReady } from '../media/media';
+import { LEVELS, startLevel, type PerfSnapshot } from './perf';
 
 interface MediaEl {
   clip: string; media: string; kind: 'video' | 'audio';
   el: HTMLVideoElement | HTMLAudioElement;
   gain?: GainNode; node?: MediaElementAudioSourceNode;
   dirty: boolean; frames: number; lastT: number; used: number; w: number; h: number;
-  seekAt?: number;
+  seekAt?: number; proxied?: boolean;
 }
 
 /** Live preview: owns the GPU compositor, the <video>/<audio> elements and the playback clock. */
@@ -25,7 +26,11 @@ export class Engine implements Provider {
   private raf = 0; private renderQueued = false; private seekToken = 0;
   private sizeKey = '';
   private box: { w: number; h: number } | undefined;
-  private adapt = 1;            // automatic preview-resolution scale while playing
+  private level = 0;            // performance level (see perf.ts): 0 = full quality … 4 = lightest
+  private baseLevel = 0;
+  private bad = new Set<number>(); // levels that proved too heavy for this project
+  private emaMs = 0; private emaFps = 0; private dropped = 0;
+  onPerf: () => void = () => {};
   private tLast = 0;
   private pvLong = 1280;                       // long side of the preview in pixels
   private scratch = new Map<string, HTMLCanvasElement>();
@@ -43,7 +48,10 @@ export class Engine implements Provider {
       if (c === 'project' || c === 'ui' || c === 'media') this.requestRender();
       else if (c === 'time' && !this.playing) this.requestRender();
     });
+    this.baseLevel = this.level = startLevel(this.comp.gl);
     this.applySize();
+    onProxyReady(() => this.requestRender());
+    store.on(c => { if (c === 'project' && !this.playing && this.bad.size) this.bad.clear(); });
   }
 
   // ------------------------------------------------------------------ sizing
@@ -56,7 +64,7 @@ export class Engine implements Provider {
       const fit = Math.min(box.w / p.w, box.h / p.h) * dpr;
       long = Math.min(1280, Math.max(360, Math.round(Math.max(p.w, p.h) * fit)));
     }
-    if (this.playing) long *= this.adapt;
+    if (s === 0 && this.playing) long *= LEVELS[this.level].scale;
     this.pvLong = long;
     const k = Math.min(1, long / Math.max(p.w, p.h));
     const w = Math.max(2, Math.round(p.w * k)), h = Math.max(2, Math.round(p.h * k));
@@ -103,13 +111,15 @@ export class Engine implements Provider {
     let me = this.els.get(c.id);
     const rt = mediaRT.get(c.media ?? ''); if (!rt) return null;
     if (me && me.media !== c.media) { this.release(me); me = undefined; }
+    // a small preview copy became ready: switch to it while paused (never in the middle of playback)
+    if (me && rt.proxyUrl && !me.proxied && !this.playing) { this.release(me); me = undefined; }
     if (!me) {
       const kind = c.kind === 'video' ? 'video' : 'audio';
       const el = document.createElement(kind) as HTMLVideoElement | HTMLAudioElement;
       el.preload = 'auto'; (el as HTMLVideoElement).playsInline = true;
-      el.src = rt.url;
+      el.src = rt.proxyUrl ?? rt.url;
       this.host.appendChild(el);
-      const m: MediaEl = { clip: c.id, media: c.media!, kind, el, dirty: true, frames: -1, lastT: -1, used: performance.now(), w: 0, h: 0 };
+      const m: MediaEl = { clip: c.id, media: c.media!, kind, el, dirty: true, frames: -1, lastT: -1, used: performance.now(), w: 0, h: 0, proxied: !!rt.proxyUrl };
       el.addEventListener('seeked', () => { m.dirty = true; });
       el.addEventListener('loadeddata', () => { m.dirty = true; this.requestRender(); });
       el.addEventListener('error', () => this.onError(`Couldn't play ${rt.ref.name}`));
@@ -295,21 +305,55 @@ export class Engine implements Provider {
     if (this.ctx && this.ctx.state !== 'running') { try { await this.ctx.resume(); } catch { /* ignore */ } }
   }
 
+  /** Apply the current performance level to the preview size and effects. */
+  private applyLevel() {
+    const auto = store.settings.previewRes === 0;
+    const lv = LEVELS[this.level];
+    this.comp.draft = auto && this.playing && lv.draft;
+    this.applySize();
+    this.onPerf();
+  }
+  /** Back to the level that suits this device, e.g. after removing a heavy clip. */
+  resetLevel() { this.level = this.baseLevel; this.bad.clear(); this.applyLevel(); this.requestRender(); }
+  get levelIndex() { return this.level; }
+  get reduced() { return this.level > this.baseLevel; }
+  snapshot(): PerfSnapshot {
+    const lv = LEVELS[this.level]; let dropped = 0;
+    for (const me of this.els.values()) if (me.kind === 'video') dropped += (me.el as HTMLVideoElement).getVideoPlaybackQuality?.().droppedVideoFrames ?? 0;
+    return { level: this.level, levelName: lv.name, scale: lv.scale, fpsCap: lv.fpsCap, draft: lv.draft, fps: this.emaFps, drawMs: this.emaMs,
+      layers: this.comp.stats.layers, fastLayers: this.comp.stats.fast, dropped: dropped + this.dropped };
+  }
+
+  /** Time how long the GPU needs for one preview frame of the current project (includes uploads). */
+  benchmark(frames = 24): { ms: number; w: number; h: number; layers: number } {
+    const t = store.time; this.seekToken++;
+    this.sync(t, false); this.draw(t); this.comp.gl.finish();           // warm-up (shader compile, textures)
+    const t0 = performance.now();
+    for (let i = 0; i < frames; i++) {
+      for (const me of this.els.values()) me.dirty = true;
+      this.draw(t); this.comp.gl.finish();
+    }
+    return { ms: (performance.now() - t0) / frames, w: this.comp.W, h: this.comp.H, layers: this.comp.stats.layers };
+  }
+  get gl() { return this.comp.gl; }
+
   async play() {
     if (this.playing) return;
     const end = store.duration; if (end <= 0) return;
     if (store.time >= end - 0.02) store.setTime(0);
     await this.ensureAudio();
     this.playing = true; this.seekToken++;
-    if (this.adapt < 1) this.applySize();
+    this.applyLevel();
     this.startWall = performance.now(); this.startTime = store.time;
     store.playing = true; this.onPlayState(true); store.emit('ui');
-    this.lastDraw = 0; this.ema = 0; this.drawn = 0; this.tLast = store.time;
+    this.lastDraw = 0; this.ema = 0; this.drawn = 0; this.tLast = store.time; this.dropped = 0;
+    const playStart = performance.now(); let settled = 0;
     const tick = (now: number) => {
       if (!this.playing) return;
       // Draw at the project frame rate, not at the screen refresh rate: a 60 Hz screen
       // would otherwise upload and composite every frame twice for a 30 fps project.
-      const interval = 1000 / clamp(store.project.fps || 30, 12, 60);
+      const auto = store.settings.previewRes === 0;
+      const interval = 1000 / Math.min(clamp(store.project.fps || 30, 12, 60), auto ? LEVELS[this.level].fpsCap : 60);
       if (this.lastDraw && now - this.lastDraw < interval * 0.82) { this.raf = requestAnimationFrame(tick); return; }
       let t = this.startTime + (now - this.startWall) / 1000;
       const mt = this.mediaTime(t);
@@ -325,10 +369,17 @@ export class Engine implements Provider {
       this.draw(t);
       // If the machine can't keep up, lower the preview resolution until it can.
       // (Export is never affected; it always renders at full quality.)
-      if (this.lastDraw) {
+      if (this.lastDraw && !document.hidden) {
         const dt = now - this.lastDraw; this.ema = this.ema ? this.ema * 0.9 + dt * 0.1 : dt;
-        if (++this.drawn % 45 === 0 && this.ema > interval * 1.35 && this.adapt > 0.34 && store.settings.previewRes === 0) {
-          this.adapt = Math.max(0.34, this.adapt * 0.75); this.ema = interval; this.applySize();
+        this.emaFps = 1000 / Math.max(1, this.ema); this.emaMs = this.emaMs ? this.emaMs * 0.9 + this.frameMs * 0.1 : this.frameMs;
+        if (dt > interval * 1.6) this.dropped++;
+        // The first moments of playback include loading and seeking, so they don't count.
+        // The worse it is, the sooner we react (a slideshow must not wait seconds to be noticed).
+        const over = this.ema / interval;
+        const need = over > 3 ? 5 : over > 1.8 ? 10 : 30;
+        if (now - playStart > 900 && ++settled >= need && auto && this.level < LEVELS.length - 1 && over > 1.35) {
+          this.bad.add(this.level); this.level = Math.min(LEVELS.length - 1, this.level + (over > 4 ? 2 : 1));
+          this.applyLevel(); this.ema = interval; settled = 0;
         }
       }
       this.lastDraw = now;
@@ -340,7 +391,7 @@ export class Engine implements Provider {
   pause() {
     if (!this.playing) return;
     this.playing = false; store.playing = false; cancelAnimationFrame(this.raf);
-    if (this.adapt < 1) this.applySize();
+    this.applyLevel();
     this.onPlayState(false); store.emit('ui');
     this.requestRender();
   }

@@ -31,6 +31,25 @@ void main(){
   o = vec4(c.rgb + d*uDither, 1.0);
 }`;
 
+/** Lean path for layers that only need position, opacity and the edge mask (no effects, grade or blend shader).
+ *  The full shader above is large, and weak mobile and integrated GPUs pay for that even when effects are off. */
+export const FRAG_FAST = `#version 300 es
+precision highp float;
+in vec2 vUV; out vec4 oCol;
+uniform sampler2D uTex; uniform vec2 uSize; uniform float uOpacity;
+uniform vec4 uCrop; uniform float uCorner; uniform float uFeather;
+void main(){
+  vec4 col = texture(uTex, vUV);
+  vec2 pp = vUV*uSize;
+  vec2 lo = vec2(uCrop.x, uCrop.z)*uSize;
+  vec2 hi = (1.0 - vec2(uCrop.y, uCrop.w))*uSize;
+  vec2 hs = (hi-lo)*0.5;
+  vec2 q = abs(pp-(lo+hi)*0.5) - hs + uCorner;
+  float sd = length(max(q,0.0)) + min(max(q.x,q.y),0.0) - uCorner;
+  float k = clamp(-sd/max(uFeather,1.0), 0.0, 1.0) * uOpacity;
+  oCol = vec4(col.rgb*k, col.a*k);
+}`;
+
 export const FRAG_LAYER = `#version 300 es
 precision highp float;
 precision highp sampler3D;

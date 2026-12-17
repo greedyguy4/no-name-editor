@@ -188,3 +188,14 @@ table.keys { width: 100%; border-collapse: collapse; } table.keys td { padding: 
   .proj-name { display: none; } :root { --tl-h: 220px; }
   .transport .aspects { display: none; } .time { min-width: 0; } .time b { font-size: 20px; } .time .dim { display: none; } .logo { font-size: 14px; margin-right: 6px; }
 }
+
+/* ---- diagnostics + status chips */
+.proxy-chip, .perf-chip { cursor: pointer; color: var(--signal); border-color: var(--signal); white-space: nowrap; font-size: 11px; }
+.proxy-chip { margin-right: 6px; }
+.modal h4 { margin: 14px 0 6px; font-weight: 600; font-size: 12px; color: var(--dim, #9a9a9a); }
+.diag td { padding: 3px 10px 3px 0; vertical-align: top; }
+.diag td:first-child { white-space: nowrap; }
+.diag-actions { display: flex; gap: 6px; margin: 10px 0 6px; flex-wrap: wrap; }
+.diag-copies { margin: 6px 0; max-height: 140px; overflow: auto; }
+.hint.warn { color: var(--signal); }
+.check { display: flex; gap: 8px; align-items: center; cursor: pointer; }

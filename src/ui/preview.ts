@@ -4,7 +4,7 @@ import { Engine } from '../engine/playback';
 import { clipBox, visibleClips } from '../render/layers';
 import { ASPECTS, type Clip } from '../core/types';
 import { DND, type Payload } from './library';
-import { openCanvas } from './dialogs';
+import { openCanvas, openAbout } from './dialogs';
 
 type Handle = 'tl' | 'tr' | 'bl' | 'br' | 't' | 'b' | 'l' | 'r' | 'rot' | 'move';
 
@@ -20,6 +20,7 @@ export class Preview {
   readonly engine: Engine;
   private stage: HTMLElement; private frame: HTMLElement; private canvas: HTMLCanvasElement;
   private gizmo: HTMLElement; private guideV: HTMLElement; private guideH: HTMLElement; private safe: HTMLElement;
+  private perfChip!: HTMLButtonElement;
   private playBtn!: HTMLButtonElement; private timeEl!: HTMLElement; private loopBtn!: HTMLButtonElement; private safeBtn!: HTMLButtonElement;
   private aspectBtns: HTMLButtonElement[] = [];
   private k = 1; private frameKey = ''; private showSafe = false;
@@ -40,6 +41,7 @@ export class Preview {
     this.engine = new Engine(this.canvas);
     this.engine.onPlayState = p => this.playBtn.replaceChildren(icon(p ? 'pause' : 'play', 20));
     this.engine.onError = m => toast(m, 'error', 6000);
+    this.engine.onPerf = () => this.updatePerf();
 
     this.frame.addEventListener('pointerdown', e => { if (e.target === this.canvas || e.target === this.frame || e.target === this.safe) this.down(e, 'move'); });
     this.frame.addEventListener('dblclick', () => { const c = store.primary; if (c?.kind === 'text') window.dispatchEvent(new CustomEvent('nne:edit-text')); });
@@ -58,7 +60,7 @@ export class Preview {
       if (c === 'time') { this.updateTime(); this.updateGizmo(); }
       else if (c === 'selection') this.updateGizmo();
       else if (c === 'project') { this.layout(); this.updateGizmo(); this.updateAspect(); }
-      else if (c === 'ui') { this.layout(); this.updateToggles(); }
+      else if (c === 'ui') { this.layout(); this.updateToggles(); this.updatePerf(); }
     });
     this.layout(); this.updateTime(); this.updateAspect(); this.updateToggles();
   }
@@ -67,6 +69,7 @@ export class Preview {
   private transport(): HTMLElement {
     this.playBtn = btn(icon('play', 20), { class: 'play-btn', title: 'Play / pause (Space)', onclick: () => this.engine.toggle() });
     this.timeEl = h('div', { class: 'time' });
+    this.perfChip = h('button', { type: 'button', class: 'chip perf-chip', style: 'display:none', title: 'The preview is running in a lighter mode so it stays smooth. Export is always full quality. Click for details.', onclick: () => openAbout(this.engine) }, 'Light preview');
     this.loopBtn = btn(null, { icon: 'loop', class: 'ghost', title: 'Loop playback', onclick: () => store.set('loop', !store.settings.loop) });
     this.safeBtn = btn(null, { icon: 'safe', class: 'ghost', title: 'Show TikTok / Reels safe zone', onclick: () => { this.showSafe = !this.showSafe; this.updateToggles(); } });
     const quality = h('select', { class: 'pick mini', title: 'Preview quality (export is always full quality)', onchange: () => store.set('previewRes', +quality.value) },
@@ -83,7 +86,11 @@ export class Preview {
       this.playBtn,
       btn(null, { icon: 'stepF', class: 'ghost', title: 'Next frame (→)', onclick: () => this.engine.step(1) }),
       btn(null, { icon: 'skipE', class: 'ghost', title: 'Go to end (End)', onclick: () => { this.engine.pause(); this.engine.seek(store.duration); } }),
-      this.timeEl, h('span', { class: 'grow' }), this.safeBtn, this.loopBtn, quality);
+      this.timeEl, this.perfChip, h('span', { class: 'grow' }), this.safeBtn, this.loopBtn, quality);
+  }
+  private updatePerf() {
+    const e = this.engine; const on = e.reduced && store.settings.previewRes === 0;
+    this.perfChip.style.display = on ? '' : 'none';
   }
   private updateTime() {
     this.timeEl.textContent = '';

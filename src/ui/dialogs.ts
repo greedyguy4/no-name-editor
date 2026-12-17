@@ -5,7 +5,9 @@ import { TEXT_STYLES } from '../core/catalog';
 import { clipEnd } from '../core/clipmath';
 import { exportProject, type ExportOpts } from '../engine/exporter';
 import { openSink } from '../engine/sink';
-import { mediaRT, relink, isOffline } from '../media/media';
+import { mediaRT, relink, isOffline, proxiesEnabled, setProxiesEnabled, onProxyChange } from '../media/media';
+import type { Engine } from '../engine/playback';
+import { gpuInfo } from '../engine/perf';
 
 // ------------------------------------------------------------------ modal
 export interface ModalHandle { el: HTMLElement; close(): void; body: HTMLElement }
@@ -190,4 +192,62 @@ export function openShortcuts() {
     ['Alt + drag a clip edge', 'Stretch the clip in time (changes speed)'], ['Ctrl + wheel', 'Zoom timeline'], ['Drag on preview', 'Move; corners scale, side handles STRETCH, top knob rotates'],
     ['Ctrl+S / Ctrl+O', 'Save / open project']];
   const m = modal('Keyboard shortcuts', [h('table', { class: 'keys' }, ...rows.map(([k, d]) => h('tr', null, h('td', null, h('kbd', null, k)), h('td', null, d))))], [btn('Close', { class: 'primary', onclick: () => m.close() })]);
+}
+
+// ------------------------------------------------------------------ about + diagnostics
+export function openAbout(engine: Engine) {
+  const gpu = gpuInfo(engine.gl);
+  const dec = (mime: string) => { try { return document.createElement('video').canPlayType(mime) ? 'yes' : 'no'; } catch { return 'no'; } };
+  const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  const line = (k: string, v: string | Node) => h('tr', null, h('td', { class: 'dim' }, k), h('td', null, v));
+  const live = h('table', { class: 'keys diag' });
+  const copies = h('div', { class: 'diag-copies' });
+  const result = h('div', { class: 'hint' }, 'Speed test draws the current frame many times and reports how long each takes.');
+  const paint = () => {
+    const s = engine.snapshot();
+    live.replaceChildren(
+      line('Preview mode', `${s.levelName}${s.draft ? ' (simple effects)' : ''} · ${Math.round(s.scale * 100)}% size · up to ${s.fpsCap} fps`),
+      line('Playing at', s.fps ? `${s.fps.toFixed(0)} fps` : 'not playing'),
+      line('Layers', `${s.layers} on screen (${s.fastLayers} on the fast path)`),
+      line('Skipped frames', String(s.dropped)));
+    const items = Object.values(store.project.media).filter(m => m.kind === 'video').map(m => {
+      const st = mediaRT.get(m.id)?.proxy;
+      const txt = !mediaRT.has(m.id) ? 'offline' : !st ? (mediaRT.get(m.id)?.proxyUrl ? 'ready' : 'not needed') : st.state === 'busy' ? `making ${Math.round(st.p * 100)}%` : st.state === 'queued' ? 'waiting' : st.state === 'ready' ? 'ready' : 'could not be made';
+      return h('tr', null, h('td', null, m.name), h('td', { class: 'dim' }, txt));
+    });
+    copies.replaceChildren(items.length ? h('table', { class: 'keys diag' }, ...items) : h('div', { class: 'dim' }, 'No video in this project yet.'));
+  };
+  paint();
+  const timer = setInterval(paint, 700);
+  const off = onProxyChange(paint);
+  const check = h('input', { type: 'checkbox', checked: proxiesEnabled(), onchange: () => setProxiesEnabled(check.checked) });
+  const m = modal('About and diagnostics', [
+    h('table', { class: 'keys diag' },
+      line('Build', __BUILD__),
+      line('Graphics', `${gpu.renderer || 'unknown'}${gpu.software ? '  (software drawing, no graphics card in use)' : ''}`),
+      line('Processor', `${navigator.hardwareConcurrency || '?'} threads${mem ? `, ${mem}+ GB memory` : ''}`),
+      line('Can play', `H.264 ${dec('video/mp4; codecs="avc1.640028"')} · HEVC ${dec('video/mp4; codecs="hvc1.1.6.L93.B0"')} · VP9 ${dec('video/webm; codecs="vp9"')}`),
+      line('Video encoder', 'VideoEncoder' in window ? 'available' : 'missing')),
+    ...(gpu.software ? [h('div', { class: 'hint warn' }, 'This computer is drawing the preview on the processor because no graphics acceleration is available. The preview runs at a lower size to stay smooth. Export is not affected. Updating the graphics driver usually fixes this.')] : []),
+    h('h4', null, 'Preview'), live,
+    h('div', { class: 'diag-actions' },
+      btn('Run speed test', { onclick: () => {
+        result.textContent = 'Testing…';
+        setTimeout(() => {
+          const r = engine.benchmark(24);
+          const fps = 1000 / Math.max(0.01, r.ms);
+          result.textContent = `One frame takes ${r.ms.toFixed(1)} ms at ${r.w}×${r.h} with ${r.layers} layer${r.layers === 1 ? '' : 's'} (about ${fps >= 1000 ? '1000+' : Math.round(fps)} fps). ` +
+            (r.ms < 12 ? 'That is plenty for smooth playback.' : r.ms < 28 ? 'Good for 30 fps playback.' : 'Too slow for full speed, so the preview will use a lighter mode.');
+        }, 30);
+      } }),
+      btn('Reset preview mode', { onclick: () => { engine.resetLevel(); paint(); toast('Preview mode reset', 'ok'); } })),
+    result,
+    h('h4', null, 'Small preview copies'),
+    h('label', { class: 'check' }, check, ' Make small copies of big or high frame rate clips for smooth playback'),
+    copies,
+    h('div', { class: 'hint' }, 'Copies are only used in the preview. Export always uses your original files.'),
+  ], [btn('Close', { class: 'primary', onclick: () => m.close() })], { wide: true });
+  // stop the refresh timer however the dialog is closed (button, Esc, backdrop)
+  const mo = new MutationObserver(() => { if (!document.body.contains(m.el)) { clearInterval(timer); off(); mo.disconnect(); } });
+  mo.observe(document.body, { childList: true });
 }

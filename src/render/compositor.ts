@@ -1,4 +1,4 @@
-import { VERT_LAYER, VERT_FULL, FRAG_LAYER, FRAG_COPY, genSource } from './shaders';
+import { VERT_LAYER, VERT_FULL, FRAG_LAYER, FRAG_FAST, FRAG_COPY, genSource } from './shaders';
 
 export type UVal = number | number[];
 
@@ -21,6 +21,25 @@ interface Prog { p: WebGLProgram; loc: Map<string, WebGLUniformLocation>; ty: Ma
 interface Target { tex: WebGLTexture; fbo: WebGLFramebuffer; w: number; h: number }
 interface TexEntry { t: WebGLTexture; w: number; h: number; hasMip: boolean; minMip: boolean; stamp: number }
 
+const ZERO = ['uBlur', 'uGlow', 'uSplit', 'uGlitch', 'uVhs', 'uPixel', 'uMirror', 'uWave', 'uInvert', 'uChroma', 'uExp', 'uCon', 'uSat', 'uVib', 'uTmp', 'uTnt',
+  'uHi', 'uSh', 'uHue', 'uFade', 'uVig', 'uGrain', 'uSharp', 'uFlashT'];
+const ZERO4 = ['uLift', 'uGamma', 'uGain'];
+/** True when the layer needs nothing from the effects shader, so the lean shader gives the same picture. */
+export function isPlain(L: GPULayer): boolean {
+  if (L.blendMode >= 10 || L.lut || L.mip) return false;
+  const u = L.u;
+  for (const k of ZERO) if (u[k]) return false;
+  for (const k of ZERO4) { const a = u[k] as number[] | undefined; if (a && (a[0] || a[1] || a[2] || a[3])) return false; }
+  if ((u.uWipe as number) >= 0 || (u.uIris as number) >= 0) return false;
+  return true;
+}
+/** Draft copy of a layer: the heaviest per-pixel effects are switched off. */
+function lighten(L: GPULayer): GPULayer {
+  if (!L.u.uGlow && !L.u.uSharp && !L.u.uGrain && !L.u.uBlur) return L;
+  const u: Record<string, UVal> = { ...L.u, uGlow: 0, uSharp: 0, uGrain: 0, uBlur: 0 };
+  return { ...L, u, mip: false };
+}
+
 export interface CompositorOpts { float?: boolean; preserve?: boolean }
 
 export class Compositor {
@@ -28,7 +47,13 @@ export class Compositor {
   W = 0; H = 0;
   floatOK = false;
   private vao: WebGLVertexArrayObject;
-  private uber: Prog; private copy: Prog;
+  private uber: Prog; private copy: Prog; private fast: Prog;
+  /** Draw statistics of the last frame (used by the diagnostics screen). */
+  stats = { layers: 0, fast: 0 };
+  /** Draft mode skips the most expensive effects (glow, sharpen, grain); used when the preview can't keep up. */
+  draft = false;
+  /** Debug: always use the full effects shader (to compare against the fast path). */
+  forceFull = false;
   private gens = new Map<string, Prog | null>();
   private acc!: Target; private back!: Target; private genT!: Target;
   private tex = new Map<string, TexEntry>();
@@ -62,6 +87,7 @@ export class Compositor {
 
     this.uber = this.program(VERT_LAYER, FRAG_LAYER);
     this.copy = this.program(VERT_FULL, FRAG_COPY);
+    this.fast = this.program(VERT_LAYER, FRAG_FAST);
 
     this.dummy2d = this.mkTex2D(1, 1, gl.RGBA8, null);
     this.dummy3d = gl.createTexture()!;
@@ -268,6 +294,7 @@ export class Compositor {
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.acc.fbo);
     gl.viewport(0, 0, this.W, this.H);
+    if (!this.forceFull && L.kind !== 'adjust' && isPlain(L)) { this.drawFast(L, srcTex, tw, th); return; }
     const pr = this.uber;
     gl.useProgram(pr.p);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, srcTex);
@@ -288,6 +315,20 @@ export class Compositor {
     this.drawQuad();
   }
 
+  private drawFast(L: GPULayer, srcTex: WebGLTexture, _tw: number, _th: number) {
+    const gl = this.gl; const pr = this.fast;
+    this.stats.fast++;
+    gl.useProgram(pr.p);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, srcTex);
+    this.setU(pr, 'uTex', 0);
+    this.setU(pr, 'uRes', [this.pw, this.ph]);
+    this.setU(pr, 'uCenter', [L.cx, L.cy]); this.setU(pr, 'uSize', [L.sw, L.sh]); this.setU(pr, 'uRot', L.rot);
+    this.setU(pr, 'uOpacity', L.u.uOpacity as number); this.setU(pr, 'uCrop', L.u.uCrop);
+    this.setU(pr, 'uCorner', L.u.uCorner); this.setU(pr, 'uFeather', L.u.uFeather);
+    this.setBlend(L.blendMode);
+    this.drawQuad();
+  }
+
   /** Composite `layers` (bottom → top) onto a background colour and present to the canvas. */
   render(layers: GPULayer[], bg: [number, number, number], projW = this.W, projH = this.H) {
     const gl = this.gl;
@@ -297,7 +338,8 @@ export class Compositor {
     gl.viewport(0, 0, this.W, this.H);
     gl.disable(gl.BLEND);
     gl.clearColor(bg[0], bg[1], bg[2], 1); gl.clear(gl.COLOR_BUFFER_BIT);
-    for (const L of layers) this.drawLayer(L);
+    this.stats.layers = layers.length; this.stats.fast = 0;
+    for (const L of layers) this.drawLayer(this.draft ? lighten(L) : L);
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.W, this.H);
