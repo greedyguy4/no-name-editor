@@ -19,6 +19,21 @@ export interface ExportOpts {
   format: 'mp4' | 'webm';
 }
 
+/** A reusable offscreen renderer, so many short renders don't each pay for GL start-up. */
+export interface Rig { canvas: OffscreenCanvas; comp: Compositor }
+export function createRig(): Rig {
+  const canvas = new OffscreenCanvas(16, 16);
+  return { canvas, comp: new Compositor(canvas, { float: true, preserve: true }) };
+}
+/** Render only part of the timeline (used for the preview cache). */
+export interface RangeOpts {
+  t0: number; t1: number;
+  rig?: Rig;                    // reuse this renderer instead of making (and destroying) one
+  preview?: boolean;            // read small preview copies of clips where they exist
+  keyInt?: number;              // seconds between keyframes
+  gate?: () => Promise<void>;   // awaited every few frames; lets the caller pause the render
+}
+
 export interface ExportInfo { codec: string; audioCodec: string | null; w: number; h: number; frames: number }
 
 const SR = 48000;
@@ -29,16 +44,17 @@ const yieldTask = () => new Promise<void>(res => { const c = new MessageChannel(
 class VideoFeed {
   private it: AsyncGenerator<WrappedCanvas | null, void, unknown>;
   private constructor(private input: Input, it: AsyncGenerator<WrappedCanvas | null, void, unknown>) { this.it = it; }
-  static async create(clip: Clip, f0: number, f1: number, fps: number, longEdge: number): Promise<VideoFeed> {
+  static async create(clip: Clip, f0: number, f1: number, fps: number, longEdge: number, preview = false): Promise<VideoFeed> {
     const rt = mediaRT.get(clip.media!)!;
-    const input = new Input({ source: new BlobSource(rt.file), formats: ALL_FORMATS });
+    const input = new Input({ source: new BlobSource(preview && rt.proxyBlob ? rt.proxyBlob : rt.file), formats: ALL_FORMATS });
     const track = await input.getPrimaryVideoTrack();
     if (!track) throw new Error(`${rt.ref.name} has no video`);
     const first = await track.getFirstTimestamp();
     const dur = rt.ref.dur;
     const opts: ConstructorParameters<typeof CanvasSink>[1] = { poolSize: 3 };
     const native = Math.max(track.displayWidth, track.displayHeight);
-    if (native > longEdge * 2) { if (track.displayWidth >= track.displayHeight) opts.width = longEdge * 2; else opts.height = longEdge * 2; }
+    const f = preview ? 1.25 : 2;      // previews don't need the extra detail
+    if (native > longEdge * f) { const to = Math.round(longEdge * f); if (track.displayWidth >= track.displayHeight) opts.width = to; else opts.height = to; }
     const sink = new CanvasSink(track, opts);
     function* stamps() {
       for (let f = f0; f <= f1; f++) {
@@ -112,7 +128,7 @@ function audioClips(p: Project): Clip[] {
 
 class Mixer {
   private readers = new Map<string, AudioReader | null>();
-  constructor(private p: Project, readonly clips: Clip[]) {}
+  constructor(private p: Project, readonly clips: Clip[], private tEnd = Infinity) {}
   private gain(c: Clip, lt: number): number {
     let g = valueAt(c, 'vol', clamp(lt, 0, c.dur));
     if (c.fadeIn && c.fadeIn > 0) g *= clamp(lt / c.fadeIn, 0, 1);
@@ -125,7 +141,11 @@ class Mixer {
     for (const c of this.clips) {
       if (c.start >= t1 || clipEnd(c) <= t0) continue;
       let r = this.readers.get(c.id);
-      if (r === undefined) { r = await AudioReader.create(c, c.src, srcTimeAt(c, c.dur)); this.readers.set(c.id, r); }
+      if (r === undefined) {
+        // start reading where this block starts, not at the beginning of the clip
+        const l0 = clamp(t0 - c.start, 0, c.dur), l1 = clamp(this.tEnd - c.start, 0, c.dur);
+        r = await AudioReader.create(c, l0 <= 0 ? c.src : srcTimeAt(c, l0), srcTimeAt(c, l1)); this.readers.set(c.id, r);
+      }
       if (!r) continue;
       const j0 = Math.max(0, Math.ceil((c.start - t0) * SR)), j1 = Math.min(n, Math.floor((clipEnd(c) - t0) * SR));
       if (j1 <= j0) continue;
@@ -170,12 +190,15 @@ class ExportProvider implements Provider {
 // -------------------------------------------------------------------- export
 export async function exportProject(
   p: Project, o: ExportOpts, sink: OutSink,
-  onProgress: (frac: number, msg: string) => void, signal: AbortSignal,
+  onProgress: (frac: number, msg: string) => void, signal: AbortSignal, range?: RangeOpts,
 ): Promise<ExportInfo> {
   const dur = projectDuration(p);
   if (dur <= 0) throw new Error('Nothing to export yet');
   const fps = o.fps;
   const N = Math.max(1, Math.round(dur * fps));
+  const F0 = range ? clamp(Math.round(range.t0 * fps), 0, N - 1) : 0;
+  const F1 = range ? clamp(Math.round(range.t1 * fps), F0 + 1, N) : N;
+  const T0 = F0 / fps, T1 = F1 / fps, NF = F1 - F0;
   const k = o.res > 0 ? o.res / Math.min(p.w, p.h) : 1;
   const W = even(p.w * k), H = even(p.h * k);
 
@@ -188,26 +211,28 @@ export async function exportProject(
   const aClips = o.audio ? audioClips(p) : [];
   const acodec = aClips.length ? await getFirstEncodableAudioCodec(fmt.getSupportedAudioCodecs(), { numberOfChannels: 2, sampleRate: SR }) : null;
 
-  const canvas = new OffscreenCanvas(W, H);
-  const comp = new Compositor(canvas, { float: true, preserve: true });
+  const rig = range?.rig;
+  const canvas = rig ? rig.canvas : new OffscreenCanvas(W, H);
+  if (rig) { canvas.width = W; canvas.height = H; }
+  const comp = rig ? rig.comp : new Compositor(canvas, { float: true, preserve: true });
   comp.setSize(W, H);
   const prov = new ExportProvider(comp);
 
   const output = new Output({ format: fmt, target: sink.target });
-  const vsrc = new CanvasSource(canvas, { codec: vcodec, bitrate, keyFrameInterval: 2 });
+  const vsrc = new CanvasSource(canvas, { codec: vcodec, bitrate, keyFrameInterval: range?.keyInt ?? 2 });
   output.addVideoTrack(vsrc, { frameRate: fps });
   let asrc: AudioSampleSource | null = null;
   if (acodec) { asrc = new AudioSampleSource({ codec: acodec, bitrate: 192_000 }); output.addAudioTrack(asrc); }
   await output.start();
 
-  const mixer = new Mixer(p, aClips);
+  const mixer = new Mixer(p, aClips, T1);
   const feeds = new Map<string, VideoFeed>();
   const [bgr, bgg, bgb] = hexToRgb(p.bg);
-  const AB = SR / 2; const totalA = Math.ceil(dur * SR); let audioDone = 0;
-  const lastFrameOf = (c: Clip) => Math.min(N - 1, Math.ceil(clipEnd(c) * fps - 1e-6) - 1);
+  const AB = SR / 2; const totalA = Math.ceil(NF / fps * SR); let audioDone = 0;
+  const lastFrameOf = (c: Clip) => Math.min(F1 - 1, Math.ceil(clipEnd(c) * fps - 1e-6) - 1);
 
   try {
-    for (let f = 0; f < N; f++) {
+    for (let f = F0; f < F1; f++) {
       if (signal.aborted) throw new DOMException('Export cancelled', 'AbortError');
       const t = f / fps;
       const vis = visibleClips(p, t);
@@ -215,27 +240,27 @@ export async function exportProject(
       for (const c of vis) {
         if (c.kind !== 'video' || !mediaRT.has(c.media ?? '')) continue;
         let feed = feeds.get(c.id);
-        if (!feed) { feed = await VideoFeed.create(c, f, Math.max(f, lastFrameOf(c)), fps, Math.max(W, H)); feeds.set(c.id, feed); }
+        if (!feed) { feed = await VideoFeed.create(c, f, Math.max(f, lastFrameOf(c)), fps, Math.max(W, H), !!range?.preview); feeds.set(c.id, feed); }
         prov.cur.set(c.id, await feed.next());
         if (f >= lastFrameOf(c)) { feed.close(); feeds.delete(c.id); comp.dropTexture('c:' + c.id); }
       }
       const layers = buildLayers(p, t, prov);
       comp.render(layers, [bgr, bgg, bgb], p.w, p.h);
-      await vsrc.add(f / fps, 1 / fps);
+      await vsrc.add((f - F0) / fps, 1 / fps);
 
       if (asrc) {
-        while (audioDone < totalA && audioDone / SR < (f + 1) / fps + 0.25) {
+        while (audioDone < totalA && audioDone / SR < (f - F0 + 1) / fps + 0.25) {
           const n = Math.min(AB, totalA - audioDone);
-          const data = await mixer.block(audioDone / SR, n);
+          const data = await mixer.block(T0 + audioDone / SR, n);
           const s = new AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate: SR, timestamp: audioDone / SR });
           await asrc.add(s); s.close(); audioDone += n;
         }
       }
-      if (f % 6 === 0) { onProgress((f + 1) / N, `Rendering frame ${f + 1} of ${N}`); await yieldTask(); }
+      if (f % 6 === 0) { onProgress((f - F0 + 1) / NF, `Rendering frame ${f - F0 + 1} of ${NF}`); await yieldTask(); if (range?.gate) await range.gate(); }
     }
     if (asrc) while (audioDone < totalA) {
       const n = Math.min(AB, totalA - audioDone);
-      const data = await mixer.block(audioDone / SR, n);
+      const data = await mixer.block(T0 + audioDone / SR, n);
       const s = new AudioSample({ data, format: 'f32-planar', numberOfChannels: 2, sampleRate: SR, timestamp: audioDone / SR });
       await asrc.add(s); s.close(); audioDone += n;
     }
@@ -247,8 +272,8 @@ export async function exportProject(
     throw e;
   } finally {
     for (const fd of feeds.values()) fd.close();
-    mixer.close(); comp.dispose();
+    mixer.close(); if (!rig) comp.dispose();
   }
   void preRoll;
-  return { codec: vcodec, audioCodec: acodec, w: W, h: H, frames: N };
+  return { codec: vcodec, audioCodec: acodec, w: W, h: H, frames: NF };
 }

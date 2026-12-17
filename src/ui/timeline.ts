@@ -6,6 +6,7 @@ import { GEN_BY_ID, LOOK_BY_ID } from '../core/catalog';
 import { mediaRT, thumbAt, ensurePeaks, PEAKS_PER_SEC } from '../media/media';
 import { DND, type Payload } from './library';
 import { detectBeats } from '../media/beats';
+import { previewCache } from '../engine/cache';
 
 const HEADER = 118;
 const V_H = 58, A_H = 44, RULER_H = 28;
@@ -40,6 +41,8 @@ export class Timeline {
     this.el = h('section', { class: 'timeline' }, this.toolbar(), this.scroller);
 
     this.scroller.addEventListener('scroll', () => this.drawRuler(), { passive: true });
+    let lastSegs = -1; let rq = 0;
+    previewCache.onChange(() => { const n = previewCache.stats().segments; if (n === lastSegs || rq) return; lastSegs = n; rq = requestAnimationFrame(() => { rq = 0; this.drawRuler(); }); });
     new ResizeObserver(() => { this.queue(); }).observe(this.scroller);
     this.scroller.addEventListener('wheel', e => {
       if (e.ctrlKey || e.metaKey) {
@@ -502,6 +505,12 @@ export class Timeline {
       const x = Math.round(t * z - off);
       g.fillText(major < 1 ? t.toFixed(2) + 's' : fmtTime(t, store.project.fps, false), x + 4, 2);
     }
+    // parts of the timeline that have a rendered preview (smooth playback) get a bar along the bottom edge
+    g.fillStyle = acc; g.globalAlpha = 0.85;
+    for (const r of previewCache.ranges()) {
+      const x0 = Math.max(0, r.t0 * z - off), x1 = Math.min(w, r.t1 * z - off); if (x1 > x0) g.fillRect(x0, RULER_H - 3, x1 - x0, 3);
+    }
+    g.globalAlpha = 1;
     // markers
     g.fillStyle = acc;
     for (const m of store.project.markers) {

@@ -17,6 +17,7 @@ export interface MediaRT {
   peaks?: Float32Array;          // abs-peak per bucket
   lut?: { n: number; data: Uint8Array };
   peaksBusy?: boolean;
+  proxyBlob?: Blob;              // the same copy as a Blob (the preview renderer decodes from it)
   proxyUrl?: string;             // small copy used for smooth preview (export always uses the original)
   proxy?: { state: 'queued' | 'busy' | 'ready' | 'failed'; p: number };
 }
@@ -327,7 +328,7 @@ async function makeProxy(rt: MediaRT) {
     if (handle) { const f = await handle.getFile(); blob = new Blob([f], { type: mime }); }
     else { const buf = (target as BufferTarget).buffer; if (!buf) throw new Error('empty proxy'); blob = new Blob([buf], { type: mime }); }
     if (!blob.size) throw new Error('empty proxy');
-    rt.proxyUrl = URL.createObjectURL(blob);
+    rt.proxyBlob = blob; rt.proxyUrl = URL.createObjectURL(blob);
     rt.proxy = { state: 'ready', p: 1 };
     proxyReadyListeners.forEach(f => f(r.id));
   } catch (e) {

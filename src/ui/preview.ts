@@ -5,6 +5,7 @@ import { clipBox, visibleClips } from '../render/layers';
 import { ASPECTS, type Clip } from '../core/types';
 import { DND, type Payload } from './library';
 import { openCanvas, openAbout } from './dialogs';
+import { previewCache } from '../engine/cache';
 
 type Handle = 'tl' | 'tr' | 'bl' | 'br' | 't' | 'b' | 'l' | 'r' | 'rot' | 'move';
 
@@ -38,6 +39,7 @@ export class Preview {
     this.frame = h('div', { class: 'frame' }, this.canvas, this.safe, this.guideV, this.guideH, this.gizmo);
     this.stage = h('div', { class: 'stage' }, this.frame);
     this.el = h('section', { class: 'preview' }, this.stage, this.transport());
+    this.stage.appendChild(this.perfChip);       // status badge in the corner of the picture, so it never crowds the controls
     this.engine = new Engine(this.canvas);
     this.engine.onPlayState = p => this.playBtn.replaceChildren(icon(p ? 'pause' : 'play', 20));
     this.engine.onError = m => toast(m, 'error', 6000);
@@ -86,11 +88,17 @@ export class Preview {
       this.playBtn,
       btn(null, { icon: 'stepF', class: 'ghost', title: 'Next frame (→)', onclick: () => this.engine.step(1) }),
       btn(null, { icon: 'skipE', class: 'ghost', title: 'Go to end (End)', onclick: () => { this.engine.pause(); this.engine.seek(store.duration); } }),
-      this.timeEl, this.perfChip, h('span', { class: 'grow' }), this.safeBtn, this.loopBtn, quality);
+      this.timeEl, h('span', { class: 'grow' }), this.safeBtn, this.loopBtn, quality);
   }
   private updatePerf() {
-    const e = this.engine; const on = e.reduced && store.settings.previewRes === 0;
-    this.perfChip.style.display = on ? '' : 'none';
+    const e = this.engine; const pr = previewCache.progress; const pct = Math.round(pr.p * 100);
+    let text = '', tip = '';
+    if (e.waiting) { text = `Rendering ${pct}%`; tip = 'Getting the next part of the edit ready so it plays smoothly. Playback continues by itself.'; }
+    else if (e.rendered) { text = 'Rendered'; tip = 'Playing a pre-rendered copy of your edit so it stays smooth. Export is always full quality. Click for details.'; }
+    else if (pr.busy && previewCache.mode !== 'live') { text = `Rendering ${pct}%`; tip = 'Rendering the timeline in the background so playback is smooth. You can keep editing.'; }
+    else if (e.reduced && store.settings.previewRes === 0) { text = 'Light'; tip = 'The preview is running in a lighter mode so it stays smooth. Export is always full quality. Click for details.'; }
+    this.perfChip.style.display = text ? '' : 'none';
+    if (text) { this.perfChip.textContent = text; this.perfChip.title = tip; }
   }
   private updateTime() {
     this.timeEl.textContent = '';

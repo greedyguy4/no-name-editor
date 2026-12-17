@@ -190,6 +190,8 @@ table.keys { width: 100%; border-collapse: collapse; } table.keys td { padding: 
 }
 
 /* ---- diagnostics + status chips */
+.stage { position: relative; }
+.stage .perf-chip { position: absolute; top: 8px; left: 8px; z-index: 6; background: rgba(20,20,20,.82); padding: 3px 9px; }
 .proxy-chip, .perf-chip { cursor: pointer; color: var(--signal); border-color: var(--signal); white-space: nowrap; font-size: 11px; }
 .proxy-chip { margin-right: 6px; }
 .modal h4 { margin: 14px 0 6px; font-weight: 600; font-size: 12px; color: var(--dim, #9a9a9a); }

@@ -8,6 +8,7 @@ import { openSink } from '../engine/sink';
 import { mediaRT, relink, isOffline, proxiesEnabled, setProxiesEnabled, onProxyChange } from '../media/media';
 import type { Engine } from '../engine/playback';
 import { gpuInfo } from '../engine/perf';
+import { previewCache, type PlayMode } from '../engine/cache';
 
 // ------------------------------------------------------------------ modal
 export interface ModalHandle { el: HTMLElement; close(): void; body: HTMLElement }
@@ -202,6 +203,7 @@ export function openAbout(engine: Engine) {
   const line = (k: string, v: string | Node) => h('tr', null, h('td', { class: 'dim' }, k), h('td', null, v));
   const live = h('table', { class: 'keys diag' });
   const copies = h('div', { class: 'diag-copies' });
+  const cacheLine = h('div', { class: 'dim' });
   const result = h('div', { class: 'hint' }, 'Speed test draws the current frame many times and reports how long each takes.');
   const paint = () => {
     const s = engine.snapshot();
@@ -210,6 +212,8 @@ export function openAbout(engine: Engine) {
       line('Playing at', s.fps ? `${s.fps.toFixed(0)} fps` : 'not playing'),
       line('Layers', `${s.layers} on screen (${s.fastLayers} on the fast path)`),
       line('Skipped frames', String(s.dropped)));
+    const cs = previewCache.stats(); const cp = previewCache.progress;
+    cacheLine.textContent = `Rendered preview: ${cs.segments} part${cs.segments === 1 ? '' : 's'} kept (${(cs.bytes / 1048576).toFixed(0)} MB)${cp.busy ? `, rendering part ${cp.i + 1} (${Math.round(cp.p * 100)}%)` : ''}`;
     const items = Object.values(store.project.media).filter(m => m.kind === 'video').map(m => {
       const st = mediaRT.get(m.id)?.proxy;
       const txt = !mediaRT.has(m.id) ? 'offline' : !st ? (mediaRT.get(m.id)?.proxyUrl ? 'ready' : 'not needed') : st.state === 'busy' ? `making ${Math.round(st.p * 100)}%` : st.state === 'queued' ? 'waiting' : st.state === 'ready' ? 'ready' : 'could not be made';
@@ -230,6 +234,13 @@ export function openAbout(engine: Engine) {
       line('Video encoder', 'VideoEncoder' in window ? 'available' : 'missing')),
     ...(gpu.software ? [h('div', { class: 'hint warn' }, 'This computer is drawing the preview on the processor because no graphics acceleration is available. The preview runs at a lower size to stay smooth. Export is not affected. Updating the graphics driver usually fixes this.')] : []),
     h('h4', null, 'Preview'), live,
+    h('h4', null, 'Playback'),
+    h('div', { class: 'diag-actions' }, ...(['auto', 'live', 'rendered'] as PlayMode[]).map(m =>
+      btn({ auto: 'Automatic', live: 'Always live', rendered: 'Always rendered' }[m], { class: previewCache.mode === m ? 'primary' : '', onclick: ev => {
+        previewCache.setMode(m); (ev.currentTarget as HTMLElement).parentElement!.querySelectorAll('button').forEach(b => b.classList.remove('primary')); (ev.currentTarget as HTMLElement).classList.add('primary');
+      } }))),
+    h('div', { class: 'hint' }, 'Automatic plays your edit live when this device can keep up, and plays a pre-rendered copy when it cannot. Always rendered is smooth on any device but needs a moment to render after edits.'),
+    cacheLine,
     h('div', { class: 'diag-actions' },
       btn('Run speed test', { onclick: () => {
         result.textContent = 'Testing…';
@@ -240,7 +251,8 @@ export function openAbout(engine: Engine) {
             (r.ms < 12 ? 'That is plenty for smooth playback.' : r.ms < 28 ? 'Good for 30 fps playback.' : 'Too slow for full speed, so the preview will use a lighter mode.');
         }, 30);
       } }),
-      btn('Reset preview mode', { onclick: () => { engine.resetLevel(); paint(); toast('Preview mode reset', 'ok'); } })),
+      btn('Reset preview mode', { onclick: () => { engine.resetLevel(); previewCache.markHeavy(false); paint(); toast('Preview mode reset', 'ok'); } }),
+      btn('Clear rendered preview', { onclick: () => { void previewCache.clear().then(paint); } })),
     result,
     h('h4', null, 'Small preview copies'),
     h('label', { class: 'check' }, check, ' Make small copies of big or high frame rate clips for smooth playback'),

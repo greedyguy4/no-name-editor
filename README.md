@@ -93,6 +93,21 @@ This produces an unsigned APK that phones refuse to install. Sign it once with y
 `zipalign` and `apksigner` live in `%ANDROID_HOME%\build-tools\<version>\`. Keep `my-release.jks` safe: updates
 must be signed with the same key. For the Play Store use `--aab` instead of `--apk`.
 
+## How the preview stays smooth
+
+Compositing an edit live (decode, effects, draw, all inside one frame) is more than some phones and laptops can do,
+so the preview works the way After Effects and Premiere do:
+
+- **Live** playback is used when the device can keep up (measured when you press play).
+- When it can't (slow graphics, heavy edit, dropped frames), the editor **renders the timeline ahead** in 4 second
+  parts at a small size with the same renderer as Export, into the app's private storage, and plays those parts as
+  ordinary video. Editing a clip only re-renders the parts it touches. A bar under the timeline ruler shows which
+  parts are ready.
+- Big or high frame rate clips also get a small **preview copy** (540p, 30 fps) made in the background.
+  Export always reads your original files.
+- File > About and diagnostics shows the build number, graphics card, a speed test and the playback mode
+  (Automatic / Always live / Always rendered).
+
 ## Use your own icon
 
 `app-icon.png` is a plain placeholder. Replace it with your logo (a square PNG, 1024 x 1024) and run:
@@ -104,7 +119,7 @@ must be signed with the same key. For the Play Store use `--aab` instead of `--a
     src/core      project data model, undo, store, catalog of looks / effects / overlays / templates
     src/render    WebGL2 compositor (grading, blend modes, effects, generated overlays)
     src/media     import, thumbnails, waveforms, beat detection, synthesised sounds
-    src/engine    playback, audio mixing, export (H.264 / VP9 to MP4 or WebM)
+    src/engine    playback, rendered-preview cache and player, performance governor, audio mixing, export
     src/ui        panels: library, preview, inspector, timeline, dialogs, files
     src-tauri     Tauri shell (Rust), permissions in capabilities/default.json
     dev           browser test harness (not part of the app build)
