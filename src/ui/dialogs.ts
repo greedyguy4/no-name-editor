@@ -62,7 +62,7 @@ export function openExport(beforeStart: () => void = () => {}) {
     const name = (p.name || 'edit').replace(/[^\w\- ]+/g, '').trim() || 'edit';
     const sink = await openSink(`${name}.${o.format}`, o.format);
     if (!sink) return;
-    exporting = true; go.disabled = true; form.style.display = 'none'; prog.style.display = '';
+    exporting = true; previewCache.hold(true); go.disabled = true; form.style.display = 'none'; prog.style.display = '';
     cancel.textContent = 'Cancel';
     const t0 = performance.now();
     try {
@@ -82,7 +82,7 @@ export function openExport(beforeStart: () => void = () => {}) {
       if (ac.signal.aborted) { toast('Export cancelled'); m.close(); } else {
         msg.textContent = 'Export failed: ' + (e as Error).message; msg.classList.add('err'); cancel.textContent = 'Close';
       }
-    } finally { exporting = false; }
+    } finally { exporting = false; previewCache.hold(false); }
   } });
   const cancel = btn('Close', { onclick: () => { if (exporting) ac.abort(); else m.close(); } });
   m = modal('Export video', [form, prog], [cancel, go], { dismiss: false });
@@ -212,8 +212,8 @@ export function openAbout(engine: Engine) {
       line('Playing at', s.fps ? `${s.fps.toFixed(0)} fps` : 'not playing'),
       line('Layers', `${s.layers} on screen (${s.fastLayers} on the fast path)`),
       line('Skipped frames', String(s.dropped)));
-    const cs = previewCache.stats(); const cp = previewCache.progress;
-    cacheLine.textContent = `Rendered preview: ${cs.segments} part${cs.segments === 1 ? '' : 's'} kept (${(cs.bytes / 1048576).toFixed(0)} MB)${cp.busy ? `, rendering part ${cp.i + 1} (${Math.round(cp.p * 100)}%)` : ''}`;
+    const cs = previewCache.stats(); const ov = previewCache.overall();
+    cacheLine.textContent = `Rendered preview: ${ov.ready} of ${ov.total} parts around the playhead ready · ${cs.segments} kept (${(cs.bytes / 1048576).toFixed(0)} MB) · rendered ${cs.worker ? 'in the background' : 'in the editor'}${ov.busy && ov.ready < ov.total ? ` · ${Math.round(ov.p * 100)}%` : ''}`;
     const items = Object.values(store.project.media).filter(m => m.kind === 'video').map(m => {
       const st = mediaRT.get(m.id)?.proxy;
       const txt = !mediaRT.has(m.id) ? 'offline' : !st ? (mediaRT.get(m.id)?.proxyUrl ? 'ready' : 'not needed') : st.state === 'busy' ? `making ${Math.round(st.p * 100)}%` : st.state === 'queued' ? 'waiting' : st.state === 'ready' ? 'ready' : 'could not be made';
@@ -235,11 +235,11 @@ export function openAbout(engine: Engine) {
     ...(gpu.software ? [h('div', { class: 'hint warn' }, 'This computer is drawing the preview on the processor because no graphics acceleration is available. The preview runs at a lower size to stay smooth. Export is not affected. Updating the graphics driver usually fixes this.')] : []),
     h('h4', null, 'Preview'), live,
     h('h4', null, 'Playback'),
-    h('div', { class: 'diag-actions' }, ...(['auto', 'live', 'rendered'] as PlayMode[]).map(m =>
-      btn({ auto: 'Automatic', live: 'Always live', rendered: 'Always rendered' }[m], { class: previewCache.mode === m ? 'primary' : '', onclick: ev => {
+    h('div', { class: 'diag-actions' }, ...(['rendered', 'live'] as PlayMode[]).map(m =>
+      btn({ rendered: 'Rendered (recommended)', live: 'Live' }[m], { class: previewCache.mode === m ? 'primary' : '', onclick: ev => {
         previewCache.setMode(m); (ev.currentTarget as HTMLElement).parentElement!.querySelectorAll('button').forEach(b => b.classList.remove('primary')); (ev.currentTarget as HTMLElement).classList.add('primary');
       } }))),
-    h('div', { class: 'hint' }, 'Automatic plays your edit live when this device can keep up, and plays a pre-rendered copy when it cannot. Always rendered is smooth on any device but needs a moment to render after edits.'),
+    h('div', { class: 'hint' }, 'Rendered plays a finished copy of your edit that is prepared ahead of the playhead and refreshed automatically after every change, so it is smooth on any device. Live draws the edit as it plays, which can stutter on heavy edits.'),
     cacheLine,
     h('div', { class: 'diag-actions' },
       btn('Run speed test', { onclick: () => {
@@ -251,7 +251,7 @@ export function openAbout(engine: Engine) {
             (r.ms < 12 ? 'That is plenty for smooth playback.' : r.ms < 28 ? 'Good for 30 fps playback.' : 'Too slow for full speed, so the preview will use a lighter mode.');
         }, 30);
       } }),
-      btn('Reset preview mode', { onclick: () => { engine.resetLevel(); previewCache.markHeavy(false); paint(); toast('Preview mode reset', 'ok'); } }),
+      btn('Reset preview mode', { onclick: () => { engine.resetLevel(); paint(); toast('Preview mode reset', 'ok'); } }),
       btn('Clear rendered preview', { onclick: () => { void previewCache.clear().then(paint); } })),
     result,
     h('h4', null, 'Small preview copies'),

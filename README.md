@@ -95,18 +95,20 @@ must be signed with the same key. For the Play Store use `--aab` instead of `--a
 
 ## How the preview stays smooth
 
-Compositing an edit live (decode, effects, draw, all inside one frame) is more than some phones and laptops can do,
-so the preview works the way After Effects and Premiere do:
+Compositing an edit live (decode, effects, draw, all inside one frame) is more than many phones and laptops can do,
+so the preview works the way After Effects and Premiere do. It always renders ahead and plays the result:
 
-- **Live** playback is used when the device can keep up (measured when you press play).
-- When it can't (slow graphics, heavy edit, dropped frames), the editor **renders the timeline ahead** in 4 second
-  parts at a small size with the same renderer as Export, into the app's private storage, and plays those parts as
-  ordinary video. Editing a clip only re-renders the parts it touches. A bar under the timeline ruler shows which
-  parts are ready.
+- The timeline is cut into 4 second parts. A **background worker** renders them with the same renderer as Export, at a
+  small size, into the app's private storage, so the editor never freezes while it renders.
+- Pressing play only ever plays finished video, which every device does smoothly. If you press play before the
+  part under the playhead is ready, it shows the live picture and a "Rendering N%" chip, and starts by itself.
+- **Every edit re-renders automatically.** Only the parts an edit touches are rendered again, the part under the
+  playhead first, then the rest outward. A bar under the timeline ruler shows which parts are ready.
+- Very long projects render a window around the playhead (a few minutes ahead) instead of everything.
 - Big or high frame rate clips also get a small **preview copy** (540p, 30 fps) made in the background.
-  Export always reads your original files.
+  Export always reads your original files, and pauses the background rendering while it runs.
 - File > About and diagnostics shows the build number, graphics card, a speed test and the playback mode
-  (Automatic / Always live / Always rendered).
+  (Rendered / Live). If background workers don't work on a device, rendering happens in the editor instead.
 
 ## Use your own icon
 

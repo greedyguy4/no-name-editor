@@ -6,7 +6,7 @@ import { valueAt, srcTimeAt, clipEnd, hexToRgb, hasKeys } from '../core/clipmath
 import { clamp } from '../core/ease';
 import { mediaRT, onProxyReady } from '../media/media';
 import { LEVELS, startLevel, type PerfSnapshot } from './perf';
-import { previewCache, segIndex, SEG } from './cache';
+import { previewCache } from './cache';
 import { CachePlayer, type PlayerCallbacks } from './cacheplayer';
 
 interface MediaEl {
@@ -36,7 +36,7 @@ export class Engine implements Provider {
   /** Playing from the pre-rendered copy instead of compositing live. */
   rendered = false; waiting = false;
   private cplayer: CachePlayer | null = null; private rcb: PlayerCallbacks | null = null;
-  private forceLive = false; private prefetchTimer = 0; private lastDropped = 0;
+  private forceLive = false;
   private tLast = 0;
   private pvLong = 1280;                       // long side of the preview in pixels
   private scratch = new Map<string, HTMLCanvasElement>();
@@ -58,39 +58,11 @@ export class Engine implements Provider {
     this.applySize();
     onProxyReady(() => this.requestRender());
     store.on(c => { if (c === 'project' && !this.playing && this.bad.size) this.bad.clear(); });
-    // While idle, get the timeline around the playhead rendered so that pressing play is instant.
-    store.on(c => { if (c === 'project' || c === 'time' || c === 'media') this.schedulePrefetch(); });
     previewCache.onChange(() => this.onPerf());
   }
 
-  private droppedTotal(): number {
-    let d = 0;
-    for (const me of this.els.values()) if (me.kind === 'video') d += (me.el as HTMLVideoElement).getVideoPlaybackQuality?.().droppedVideoFrames ?? 0;
-    return d;
-  }
-
-  private schedulePrefetch() {
-    if (this.playing) return;
-    clearTimeout(this.prefetchTimer);
-    const m = previewCache.mode;
-    if (m === 'live' || this.forceLive || !(m === 'rendered' || previewCache.deviceHeavy)) return;
-    this.prefetchTimer = window.setTimeout(() => { if (!this.playing && store.duration > 0) previewCache.ensure(store.time, store.time + SEG * 6); }, 1500);
-  }
-
-  /** Should this play press use the pre-rendered preview? */
-  private shouldRender(): boolean {
-    if (this.forceLive) return false;
-    const m = previewCache.mode;
-    if (m === 'live') return false;
-    if (m === 'rendered') return true;
-    if (previewCache.has(segIndex(store.time))) return true;      // already rendered: free smoothness
-    if (previewCache.deviceHeavy) return true;
-    // measure what this edit costs on this device
-    const interval = 1000 / clamp(store.project.fps || 30, 12, 60);
-    const b = this.benchmark(6);
-    if (b.ms > interval * 0.55) { previewCache.markHeavy(); return true; }
-    return false;
-  }
+  /** Playback always comes from the rendered preview unless the person chose live playback. */
+  private shouldRender(): boolean { return !this.forceLive && previewCache.mode !== 'live'; }
 
   private playRendered() {
     this.rendered = true; this.playing = true; this.seekToken++;
@@ -102,7 +74,7 @@ export class Engine implements Provider {
         if (store.settings.loop && store.duration > 0) { store.time = 0; store.emit('time'); this.cplayer!.start(0, cb); }
         else { store.setTime(store.duration); this.pause(); }
       },
-      wait: w => { this.waiting = w; this.onPerf(); },
+      wait: w => { this.waiting = w; this.onPerf(); if (w) this.requestRender(); },
       fail: why => {
         console.warn('rendered preview unavailable:', why);
         this.pause(); this.forceLive = true;
@@ -331,7 +303,7 @@ export class Engine implements Provider {
   }
 
   requestRender() {
-    if (this.renderQueued || this.playing) return;
+    if (this.renderQueued || (this.playing && !this.waiting)) return;   // while waiting for the render the canvas shows the live frame
     this.renderQueued = true;
     requestAnimationFrame(() => { this.renderQueued = false; void this.renderPaused(); });
   }
@@ -350,7 +322,7 @@ export class Engine implements Provider {
       }))),
       new Promise(res => setTimeout(res, 450)),
     ]);
-    if (token !== this.seekToken || this.playing) return;
+    if (token !== this.seekToken || (this.playing && !this.waiting)) return;
     for (const me of seeking) me.dirty = true;
     this.draw(t);
   }
@@ -401,14 +373,14 @@ export class Engine implements Provider {
     const end = store.duration; if (end <= 0) return;
     if (store.time >= end - 0.02) store.setTime(0);
     // Still inside the tap or key press: unlock sound for the rendered-preview player in case we switch to it.
-    if (previewCache.mode !== 'live' && !this.forceLive) { this.cplayer ??= new CachePlayer(this.canvas.parentElement!); this.cplayer.prime(); }
+    if (this.shouldRender()) { this.cplayer ??= new CachePlayer(this.canvas.parentElement!); this.cplayer.prime(); }
     if (this.shouldRender()) { this.playRendered(); return; }
     await this.ensureAudio();
     this.playing = true; this.seekToken++;
     this.applyLevel();
     this.startWall = performance.now(); this.startTime = store.time;
     store.playing = true; this.onPlayState(true); store.emit('ui');
-    this.lastDraw = 0; this.ema = 0; this.drawn = 0; this.tLast = store.time; this.dropped = 0; this.lastDropped = this.droppedTotal();
+    this.lastDraw = 0; this.ema = 0; this.drawn = 0; this.tLast = store.time; this.dropped = 0;
     const playStart = performance.now(); let settled = 0;
     const tick = (now: number) => {
       if (!this.playing) return;
@@ -437,19 +409,9 @@ export class Engine implements Provider {
         if (dt > interval * 1.6) this.dropped++;
         // The first moments of playback include loading and seeking, so they don't count.
         // The worse it is, the sooner we react (a slideshow must not wait seconds to be noticed).
-        // Video the device can't decode fast enough shows up as dropped frames even when drawing is quick.
-        if (this.drawn++ % 30 === 29 && now - playStart > 1500 && auto && previewCache.mode === 'auto' && !this.forceLive) {
-          const d = this.droppedTotal();
-          const delta = d - this.lastDropped; this.lastDropped = d;
-          if (delta >= 6) { previewCache.markHeavy(); this.pause(); this.playRendered(); return; }
-        }
         const over = this.ema / interval;
         const need = over > 3 ? 5 : over > 1.8 ? 10 : 30;
         if (now - playStart > 900 && ++settled >= need && auto && this.level < LEVELS.length - 1 && over > 1.35) {
-          // Live playback can't keep up with this edit: switch to the pre-rendered preview, which can.
-          if (previewCache.mode === 'auto' && !this.forceLive) {
-            previewCache.markHeavy(); this.pause(); this.playRendered(); return;
-          }
           this.bad.add(this.level); this.level = Math.min(LEVELS.length - 1, this.level + (over > 4 ? 2 : 1));
           this.applyLevel(); this.ema = interval; settled = 0;
         }

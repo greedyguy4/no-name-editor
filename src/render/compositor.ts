@@ -217,6 +217,8 @@ export class Compositor {
   }
 
   hasTexture(key: string): boolean { return (this.tex.get(key)?.w ?? 0) > 0; }
+  /** Forget every texture (used between independent renders that share one renderer). */
+  dropAll() { for (const e of this.tex.values()) this.gl.deleteTexture(e.t); this.tex.clear(); }
   dropTexture(key: string) { const e = this.tex.get(key); if (e) { this.gl.deleteTexture(e.t); this.tex.delete(key); } }
 
   private evict() {

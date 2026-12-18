@@ -5,6 +5,7 @@ import {
 import type { MediaRef } from '../core/types';
 import { uid } from '../core/types';
 import { store } from '../core/store';
+import { setRTSource } from '../engine/rt';
 
 // Runtime (non-serialised) side of imported media: the File itself, preview URL, thumbnails, waveform.
 export interface Thumbs { frames: HTMLCanvasElement[]; times: number[] }
@@ -23,6 +24,7 @@ export interface MediaRT {
 }
 export const PEAKS_PER_SEC = 40;
 export const mediaRT = new Map<string, MediaRT>();
+setRTSource(id => mediaRT.get(id));        // the renderer reads media through this
 
 export const isOffline = (id: string) => !mediaRT.has(id);
 

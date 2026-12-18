@@ -1,14 +1,14 @@
 import {
-  Input, ALL_FORMATS, BlobSource, CanvasSink, AudioBufferSink, Output, Mp4OutputFormat, WebMOutputFormat,
+  Input, ALL_FORMATS, BlobSource, CanvasSink, AudioSampleSink, Output, Mp4OutputFormat, WebMOutputFormat,
   CanvasSource, AudioSampleSource, AudioSample, getFirstEncodableVideoCodec, getFirstEncodableAudioCodec,
-  type WrappedCanvas, type WrappedAudioBuffer,
+  type WrappedCanvas,
 } from 'mediabunny';
 import type { Project, Clip } from '../core/types';
 import { Compositor } from '../render/compositor';
 import { buildLayers, visibleClips, preRoll, type Provider, type SourceInfo } from '../render/layers';
 import { srcTimeAt, valueAt, clipEnd, hexToRgb, projectDuration } from '../core/clipmath';
 import { clamp } from '../core/ease';
-import { mediaRT } from '../media/media';
+import { getRT, hasRT } from './rt';
 import type { OutSink } from './sink';
 
 export interface ExportOpts {
@@ -45,7 +45,7 @@ class VideoFeed {
   private it: AsyncGenerator<WrappedCanvas | null, void, unknown>;
   private constructor(private input: Input, it: AsyncGenerator<WrappedCanvas | null, void, unknown>) { this.it = it; }
   static async create(clip: Clip, f0: number, f1: number, fps: number, longEdge: number, preview = false): Promise<VideoFeed> {
-    const rt = mediaRT.get(clip.media!)!;
+    const rt = getRT(clip.media!)!;
     const input = new Input({ source: new BlobSource(preview && rt.proxyBlob ? rt.proxyBlob : rt.file), formats: ALL_FORMATS });
     const track = await input.getPrimaryVideoTrack();
     if (!track) throw new Error(`${rt.ref.name} has no video`);
@@ -73,15 +73,15 @@ class AudioReader {
   private chunks: { s0: number; len: number; ch: Float32Array[] }[] = [];
   private cur = 0; private done = false;
   sr = SR; first = 0;
-  private constructor(private input: Input, private gen: AsyncGenerator<WrappedAudioBuffer, void, unknown>) {}
+  private constructor(private input: Input, private gen: AsyncGenerator<AudioSample, void, unknown>) {}
   static async create(clip: Clip, startSrc: number, endSrc: number): Promise<AudioReader | null> {
-    const rt = mediaRT.get(clip.media!); if (!rt) return null;
+    const rt = getRT(clip.media!); if (!rt) return null;
     const input = new Input({ source: new BlobSource(rt.file), formats: ALL_FORMATS });
     const track = await input.getPrimaryAudioTrack();
     if (!track || !(await track.canDecode())) { input.dispose(); return null; }
     const first = await track.getFirstTimestamp();
-    const sink = new AudioBufferSink(track);
-    const r = new AudioReader(input, sink.buffers(Math.max(0, first + startSrc - 0.25), first + endSrc + 0.25));
+    const sink = new AudioSampleSink(track);   // AudioSample (WebCodecs) rather than AudioBuffer: works inside a worker too
+    const r = new AudioReader(input, sink.samples(Math.max(0, first + startSrc - 0.25), first + endSrc + 0.25));
     r.first = first;
     return r;
   }
@@ -91,10 +91,13 @@ class AudioReader {
       if (last && last.s0 + last.len > frame) return;
       const n = await this.gen.next();
       if (n.done) { this.done = true; return; }
-      const b = n.value.buffer; this.sr = b.sampleRate;
+      const b = n.value; this.sr = b.sampleRate;
       const ch: Float32Array[] = [];
-      for (let c = 0; c < Math.min(2, b.numberOfChannels); c++) ch.push(b.getChannelData(c).slice());
-      this.chunks.push({ s0: Math.round(n.value.timestamp * b.sampleRate), len: b.length, ch });
+      for (let c = 0; c < Math.min(2, b.numberOfChannels); c++) {
+        const a = new Float32Array(b.numberOfFrames); b.copyTo(a, { planeIndex: c, format: 'f32-planar' }); ch.push(a);
+      }
+      this.chunks.push({ s0: Math.round(b.timestamp * b.sampleRate), len: b.numberOfFrames, ch });
+      b.close();
     }
   }
   private at(c: number, i: number): number {
@@ -119,7 +122,7 @@ function audioClips(p: Project): Clip[] {
   for (const id in p.clips) {
     const c = p.clips[id];
     if (c.kind !== 'audio' && c.kind !== 'video') continue;
-    const m = p.media[c.media ?? '']; if (!m || !m.hasAudio || !mediaRT.has(m.id) || c.mute) continue;
+    const m = p.media[c.media ?? '']; if (!m || !m.hasAudio || !hasRT(m.id) || c.mute) continue;
     const tr = p.tracks.find(t => t.id === c.track); if (!tr || tr.mute || (tr.kind === 'v' && tr.hide)) continue;
     out.push(c);
   }
@@ -175,7 +178,7 @@ class ExportProvider implements Provider {
   dims = new Map<string, { w: number; h: number }>();
   constructor(private comp: Compositor) {}
   media(clip: Clip): SourceInfo | null {
-    const rt = mediaRT.get(clip.media ?? ''); if (!rt) return null;
+    const rt = getRT(clip.media ?? ''); if (!rt) return null;
     const key = 'c:' + clip.id; const has = this.comp.hasTexture(key);
     if (clip.kind === 'image') return has ? { src: null, w: rt.ref.w, h: rt.ref.h } : rt.bitmap ? { src: rt.bitmap, w: rt.bitmap.width, h: rt.bitmap.height } : null;
     const wc = this.cur.get(clip.id);
@@ -184,7 +187,7 @@ class ExportProvider implements Provider {
     return has && d ? { src: null, ...d } : null;
   }
   has(key: string) { return this.comp.hasTexture(key); }
-  lut(id: string) { return mediaRT.get(id)?.lut ?? null; }
+  lut(id: string) { return getRT(id)?.lut ?? null; }
 }
 
 // -------------------------------------------------------------------- export
@@ -238,7 +241,7 @@ export async function exportProject(
       const vis = visibleClips(p, t);
       prov.cur.clear();
       for (const c of vis) {
-        if (c.kind !== 'video' || !mediaRT.has(c.media ?? '')) continue;
+        if (c.kind !== 'video' || !hasRT(c.media ?? '')) continue;
         let feed = feeds.get(c.id);
         if (!feed) { feed = await VideoFeed.create(c, f, Math.max(f, lastFrameOf(c)), fps, Math.max(W, H), !!range?.preview); feeds.set(c.id, feed); }
         prov.cur.set(c.id, await feed.next());

@@ -93,7 +93,8 @@ export class CachePlayer {
           const s = previewCache.get(i);
           if (!s) {
             if (previewCache.didFail(i)) { cb.fail('render failed'); return; }
-            v?.pause(); setWait(true); previewCache.ensure(t, t + SEG * 3, true); await sleep(80); continue;
+            if (v) { v.pause(); this.hide(v); }          // show the live picture of the edit while the render finishes
+            setWait(true); previewCache.ensure(t, t + SEG * 3, true); await sleep(80); continue;
           }
           const el: HTMLVideoElement = this.pre && this.pre.seg === s ? this.pre.el : this.other(v);
           this.pre = null;
@@ -112,7 +113,6 @@ export class CachePlayer {
         if (el.paused && !el.seeking) void el.play().catch(() => { /* retried next frame */ });
         // keep the next segments coming and get the following one ready in the idle element
         if (lt > 0.2) {
-          previewCache.ensure(t, t + SEG * 3, store.playing);
           const nx = previewCache.get(seg.i + 1);
           if (nx && (!this.pre || this.pre.seg !== nx)) {
             const idle = this.other(el);

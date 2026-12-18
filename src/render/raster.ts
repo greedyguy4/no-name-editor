@@ -3,7 +3,10 @@ import type { TextSpec, ShapeSpec } from '../core/types';
 // Text / shape / camcorder-UI rasterisers. Output is a canvas that the compositor uploads as a texture.
 // `w`/`h` are the LOGICAL size in project pixels; the canvas itself may be supersampled.
 
-export interface Raster { canvas: HTMLCanvasElement; w: number; h: number; key: string }
+type AnyCanvas = HTMLCanvasElement | OffscreenCanvas;
+type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+export interface Raster { canvas: AnyCanvas; w: number; h: number; key: string }
+const newCanvas = (w = 1, h = 1): AnyCanvas => typeof document !== 'undefined' ? Object.assign(document.createElement('canvas'), { width: w, height: h }) : new OffscreenCanvas(w, h);
 
 const cache = new Map<string, Raster>();
 const MAX = 56;
@@ -23,15 +26,14 @@ function recall(key: string): Raster | undefined {
   return r;
 }
 
-function mk(w: number, h: number): [HTMLCanvasElement, CanvasRenderingContext2D] {
-  const c = document.createElement('canvas');
-  c.width = Math.max(1, Math.ceil(w)); c.height = Math.max(1, Math.ceil(h));
-  return [c, c.getContext('2d', { alpha: true })!];
+function mk(w: number, h: number): [AnyCanvas, Ctx2D] {
+  const c = newCanvas(Math.max(1, Math.ceil(w)), Math.max(1, Math.ceil(h)));
+  return [c, c.getContext('2d', { alpha: true }) as Ctx2D];
 }
 
-let scratch: CanvasRenderingContext2D | null = null;
-function measureCtx(): CanvasRenderingContext2D {
-  if (!scratch) scratch = document.createElement('canvas').getContext('2d')!;
+let scratch: Ctx2D | null = null;
+function measureCtx(): Ctx2D {
+  if (!scratch) scratch = newCanvas().getContext('2d') as Ctx2D;
   return scratch;
 }
 

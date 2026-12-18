@@ -5,7 +5,7 @@ import { clipBox, visibleClips } from '../render/layers';
 import { ASPECTS, type Clip } from '../core/types';
 import { DND, type Payload } from './library';
 import { openCanvas, openAbout } from './dialogs';
-import { previewCache } from '../engine/cache';
+import { previewCache, segIndex } from '../engine/cache';
 
 type Handle = 'tl' | 'tr' | 'bl' | 'br' | 't' | 'b' | 'l' | 'r' | 'rot' | 'move';
 
@@ -91,12 +91,13 @@ export class Preview {
       this.timeEl, h('span', { class: 'grow' }), this.safeBtn, this.loopBtn, quality);
   }
   private updatePerf() {
-    const e = this.engine; const pr = previewCache.progress; const pct = Math.round(pr.p * 100);
+    const e = this.engine; const live = previewCache.mode === 'live';
+    const ov = previewCache.overall(); const here = previewCache.partProgress(segIndex(store.time));
     let text = '', tip = '';
-    if (e.waiting) { text = `Rendering ${pct}%`; tip = 'Getting the next part of the edit ready so it plays smoothly. Playback continues by itself.'; }
+    if (e.waiting) { text = `Rendering ${Math.round(Math.max(0, here) * 100)}%`; tip = 'Getting this part of the edit ready so it plays smoothly. Playback continues by itself.'; }
     else if (e.rendered) { text = 'Rendered'; tip = 'Playing a pre-rendered copy of your edit so it stays smooth. Export is always full quality. Click for details.'; }
-    else if (pr.busy && previewCache.mode !== 'live') { text = `Rendering ${pct}%`; tip = 'Rendering the timeline in the background so playback is smooth. You can keep editing.'; }
-    else if (e.reduced && store.settings.previewRes === 0) { text = 'Light'; tip = 'The preview is running in a lighter mode so it stays smooth. Export is always full quality. Click for details.'; }
+    else if (!live && ov.busy && ov.ready < ov.total) { text = `Rendering ${Math.round(ov.p * 100)}%`; tip = 'Rendering your edit in the background so playback is smooth. You can keep editing; changes are re-rendered automatically.'; }
+    else if (live && e.reduced && store.settings.previewRes === 0) { text = 'Light'; tip = 'The preview is running in a lighter mode so it stays smooth. Export is always full quality. Click for details.'; }
     this.perfChip.style.display = text ? '' : 'none';
     if (text) { this.perfChip.textContent = text; this.perfChip.title = tip; }
   }
