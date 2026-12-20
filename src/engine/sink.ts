@@ -2,7 +2,7 @@ import { BufferTarget, StreamTarget, type Target, type StreamTargetChunk } from 
 
 // Where an export is written. The editor streams to disk whenever it can, so a 30-minute
 // export never has to fit in memory:
-//   1. Tauri (Windows / Android app): native save dialog + streaming file writes
+//   1. Tauri (Windows / Linux / Android app): native save dialog + streaming file writes
 //   2. File System Access API (Chromium browsers)
 //   3. In-memory Blob + download (fallback)
 

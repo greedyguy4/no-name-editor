@@ -1,7 +1,7 @@
 # No name editor
 
 A video editor with keyframes and motion graphics, colour grading, one-tap short-form tools and a Simple / Pro switch.
-Built with Tauri 2 (Rust shell) and a TypeScript web UI. One code base for Windows now and Android later.
+Built with Tauri 2 (Rust shell) and a TypeScript web UI. One code base for Windows, Linux and Android.
 
 ## Run it in a browser first (fastest check)
 
@@ -10,6 +10,20 @@ Built with Tauri 2 (Rust shell) and a TypeScript web UI. One code base for Windo
 
 Open http://127.0.0.1:1420/ in Chrome or Edge. Everything works there except saving straight to disk, which
 falls back to a download.
+
+## Quality enhancer
+
+Select a video or photo clip, open Effects and add **Enhance** (under Quality). It runs on the GPU, before the
+picture is scaled to the canvas:
+
+- **Denoise**: edge-preserving noise removal in luma and colour, sized to the noise.
+- **Temporal**: blends in earlier frames only where nothing moves, so grain drops without ghosting (playback and export).
+- **Artifacts**: softens blocking and ringing left by heavy compression.
+- **Upscale**: edge-directed scaling up to 4x. It never goes beyond the size the clip is shown at, so preview stays fast and export uses the full output size.
+- **Sharpen** and **Deband**: contrast-adaptive sharpening with a halo limit, and smoothing of banding in gradients.
+
+Presets (Clean up, Upscale 2x, Restore old footage, Sharpen only) set every slider at once.
+Everything runs locally and needs WebGL 2, the same as the rest of the editor.
 
 ## Build the Windows app
 
@@ -33,6 +47,34 @@ The build takes a few minutes the first time. Results:
 - `src-tauri/target/release/bundle/msi/No name editor_0.1.0_x64_en-US.msi` (installer)
 - `src-tauri/target/release/no-name-editor.exe` (the bare app, no installer)
 
+## Build the Linux app
+
+Tested with Debian and Ubuntu packages. Install these once (Ubuntu 22.04 or newer, or a distribution that ships
+WebKitGTK 2.44+ as `webkit2gtk-4.1`; older versions lack WebCodecs, which the editor needs):
+
+    sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev \
+      patchelf xdg-utils file build-essential curl \
+      libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base \
+      gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav
+
+You also need Node.js 20 or newer and Rust (https://rustup.rs). Then:
+
+    npm install
+    npm run tauri dev       # opens the app in a window for testing
+    npm run tauri build     # makes the packages
+
+Results are under `src-tauri/target/release/bundle/`:
+
+- `appimage/*.AppImage` runs on most distributions and bundles the GStreamer media framework
+- `deb/*.deb` for Debian and Ubuntu (depends on the GStreamer plugins, so apt installs them)
+- `rpm/*.rpm` for Fedora and openSUSE
+
+If a video will not import or export as H.264 on Linux, the GStreamer plugins are missing. Install
+`gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad` and `gstreamer1.0-libav` (or your distribution's equivalents)
+and restart. File > About and diagnostics shows what the system can decode and encode. With the proprietary NVIDIA
+driver the app starts WebKitGTK in its compatibility renderer automatically; set `WEBKIT_DISABLE_DMABUF_RENDERER=0`
+to override.
+
 ### Build the APK without installing anything (easiest)
 
 1. Make a free account at github.com and create a new empty repository (private is fine).
@@ -40,7 +82,7 @@ The build takes a few minutes the first time. Results:
    (on the repo page: Add file > Upload files, then drag everything in. Easier: install GitHub Desktop and publish the folder).
 3. Open the repository's Actions tab, pick "Build installers" on the left and press Run workflow.
 4. After 15 to 25 minutes open the finished run and download `no-name-editor-android-apk` (and
-   `no-name-editor-windows`) from Artifacts. Unzip, send the .apk to your phone and open it
+   `no-name-editor-linux` and `no-name-editor-windows`) from Artifacts. When running by hand you can untick Windows. Unzip, send the .apk to your phone and open it
    (allow "install unknown apps" when asked).
 
 ### Build without installing anything

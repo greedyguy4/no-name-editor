@@ -3,7 +3,7 @@ import { store } from '../core/store';
 import type { Clip, Blend, TextSpec, ShapeSpec, Ease } from '../core/types';
 import { BLENDS } from '../core/types';
 import {
-  type PDef, TRANSFORM, CROP, SPEED, VOLUME, COLOR_BASIC, COLOR_FINISH, WHEELS, LOOK_MIX, LUT_MIX, LOOKS, FX_DEFS, FX_BY_ID,
+  type PDef, TRANSFORM, CROP, SPEED, VOLUME, COLOR_BASIC, COLOR_FINISH, WHEELS, LOOK_MIX, LUT_MIX, LOOKS, FX_DEFS, FX_BY_ID, ENHANCE_PRESETS,
   ANIMS, TRANSITIONS, GEN_BY_ID, FONTS, fontLabel, TEXT_STYLES, pdefOf,
 } from '../core/catalog';
 import { valueAt, hasKeys, clipEnd } from '../core/clipmath';
@@ -350,12 +350,26 @@ export class Inspector {
       const on = h('button', { class: 'btn ghost mini', type: 'button', title: 'Enable / disable', onclick: () => store.edit(id, cc => { const x = cc.fx.find(q => q.id === f.id); if (x) x.on = !x.on; }) }, icon(f.on ? 'eye' : 'eyeOff', 14));
       const rm = btn(null, { icon: 'close', class: 'mini ghost', title: 'Remove', onclick: () => store.removeFx(id, f.id) });
       const body: Node[] = def.params.map(p => this.slider(id, { ...p, k: `fx.${f.id}.${p.k}` }, { label: p.label }));
+      if (f.id === 'enhance') {
+        const isVideo = c.kind === 'video';
+        body.unshift(h('div', { class: 'quick-row' }, ...ENHANCE_PRESETS.map(pr => h('button', {
+          class: 'quick', type: 'button', title: `Set every enhance slider for "${pr.name}"`,
+          onclick: () => store.edit(id, cc => {
+            const x = cc.fx.find(q => q.id === 'enhance'); if (!x) return;
+            for (const k of Object.keys(pr.p)) { if (!isVideo && k === 'tmp') continue; x.p[k] = pr.p[k]; delete cc.kf[`fx.enhance.${k}`]; }
+          }),
+        }, pr.name))));
+        body.push(h('div', { class: 'hint' }, isVideo
+          ? 'Works on the original footage before it is scaled. Upscaling stops at the size the clip is shown at. Temporal denoise compares neighbouring frames, so it only acts during playback and export.'
+          : 'Works on the original picture before it is scaled. Upscaling stops at the size the image is shown at.'));
+      }
       if (f.id === 'chroma') body.push(this.color('Key colour', () => { const x = store.clip(id)?.fx.find(q => q.id === 'chroma'); return x ? rgbHex(x.p.kr, x.p.kg, x.p.kb) : '#00ff00'; },
         hex => store.edit(id, cc => { const x = cc.fx.find(q => q.id === 'chroma'); if (x) { const [r, g, b] = hexRgb(hex); x.p.kr = r; x.p.kg = g; x.p.kb = b; } })));
       out.push(h('div', { class: 'fx-card' + (f.on ? '' : ' off') }, h('div', { class: 'fx-head' }, h('b', null, def.name), h('span', { class: 'grow' }), on, rm), ...body));
     }
     const sel = h('select', { class: 'pick', onchange: () => { if (sel.value) { store.addFx(id, sel.value); sel.value = ''; } } },
-      h('option', { value: '' }, 'Add effect'), ...FX_DEFS.map(d => h('option', { value: d.id }, d.name)));
+      h('option', { value: '' }, 'Add effect'),
+      ...[...new Set(FX_DEFS.map(d => d.cat))].map(cat => h('optgroup', { label: cat }, ...FX_DEFS.filter(d => d.cat === cat).map(d => h('option', { value: d.id }, d.name)))));
     out.push(sel);
     return out;
   }
@@ -472,12 +486,12 @@ export class Inspector {
       this.toggleBtn('B/I', () => !!store.clip(id)?.text?.italic, v => T('italic', v), 'Italic'), this.toggleBtn('AA', () => !!store.clip(id)?.text?.upper, v => T('upper', v), 'Uppercase')));
     out.push(this.color('Colour', () => store.clip(id)?.text?.color ?? '#ffffff', v => T('color', v, `tc:${id}`)));
     out.push(this.color('Gradient to', () => store.clip(id)?.text?.color2 ?? '', v => T('color2', v || undefined, `tc2:${id}`), true));
-    out.push(this.color('Outline', () => store.clip(id)?.text?.strokeColor ?? '#000000', v => T('strokeColor', v, `ts:${id}`)));
+    out.push(this.color('Outline colour', () => store.clip(id)?.text?.strokeColor ?? '#000000', v => T('strokeColor', v, `ts:${id}`)));
     out.push(num('Outline width', 'strokeW', 0, 30, 0.5));
-    out.push(this.color('Shadow', () => store.clip(id)?.text?.shadowColor ?? '#000000', v => T('shadowColor', v, `tsh:${id}`)));
+    out.push(this.color('Shadow colour', () => store.clip(id)?.text?.shadowColor ?? '#000000', v => T('shadowColor', v, `tsh:${id}`)));
     out.push(num('Shadow blur', 'shadow', 0, 80, 1));
-    out.push(this.color('Glow', () => store.clip(id)?.text?.glowColor ?? '#ffffff', v => T('glowColor', v, `tg:${id}`)));
-    out.push(num('Glow', 'glow', 0, 1, 0.01, 100));
+    out.push(this.color('Glow colour', () => store.clip(id)?.text?.glowColor ?? '#ffffff', v => T('glowColor', v, `tg:${id}`)));
+    out.push(num('Glow size', 'glow', 0, 1, 0.01, 100));
     out.push(this.color('Background', () => store.clip(id)?.text?.bg ?? '', v => T('bg', v, `tb:${id}`), true));
     if (c.text?.bg) { out.push(num('Padding', 'bgPad', 0, 100, 1), num('Corner', 'bgRadius', 0, 100, 1)); }
     out.push(this.select('Animation', [['static', 'None'], ['type', 'Typewriter'], ['words', 'Word highlight (karaoke)'], ['pop', 'Pop-in words']], () => store.clip(id)?.text?.mode ?? 'static', v => T('mode', v as TextSpec['mode'])));
@@ -503,7 +517,7 @@ export class Inspector {
     out.push(n('Width', 'w', 0.01, 2, 0.005, 100), n('Height', 'h', 0.001, 2, 0.005, 100));
     if (c.shape?.fill2) out.push(n('Gradient angle', 'angle', 0, 360, 1));
     if (c.shape?.type === 'round') out.push(n('Roundness', 'radius', 0, 0.5, 0.01, 100));
-    out.push(this.color('Outline', () => store.clip(id)?.shape?.strokeColor ?? '#000000', v => S('strokeColor', v, `ss:${id}`)), n('Outline width', 'strokeW', 0, 60, 0.5));
+    out.push(this.color('Outline colour', () => store.clip(id)?.shape?.strokeColor ?? '#000000', v => S('strokeColor', v, `ss:${id}`)), n('Outline width', 'strokeW', 0, 60, 0.5));
     return out;
   }
 

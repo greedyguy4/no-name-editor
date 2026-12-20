@@ -33,6 +33,24 @@ export function gpuInfo(gl: WebGL2RenderingContext): GpuInfo {
 }
 
 export const isAndroid = () => typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent);
+/** Desktop Linux (Android reports 'Linux' in its user agent too, so it is excluded). */
+export const isLinux = () => typeof navigator !== 'undefined' && /linux|x11/i.test(navigator.userAgent) && !isAndroid();
+
+/** Which web view hosts the editor: WebView2 on Windows, WebKitGTK on Linux, the system WebView on Android. */
+export function hostName(): string {
+  if (isAndroid()) return 'Android';
+  if (isLinux()) return 'Linux';
+  if (typeof navigator !== 'undefined' && /windows/i.test(navigator.userAgent)) return 'Windows';
+  if (typeof navigator !== 'undefined' && /mac/i.test(navigator.userAgent)) return 'macOS';
+  return 'Browser';
+}
+
+/** What to tell someone when the editor cannot start, in terms of the system they are on. */
+export function startupHelp(): string {
+  if (isLinux()) return 'The editor needs WebGL 2 and WebCodecs. On Linux that means WebKitGTK 2.44 or newer (libwebkit2gtk-4.1) with the GStreamer plugins installed: gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad and gstreamer1.0-libav on Debian and Ubuntu, or the equivalent packages on your distribution. The AppImage already includes them.';
+  if (isAndroid()) return 'The editor needs WebGL 2 and WebCodecs. Update Android System WebView (or Chrome) from the Play Store and try again.';
+  return 'The editor needs WebGL 2 and WebCodecs (Windows 10/11 WebView2 or any current Chromium browser).';
+}
 
 /** Where to begin, before any measurement. */
 export function startLevel(gl: WebGL2RenderingContext): number {

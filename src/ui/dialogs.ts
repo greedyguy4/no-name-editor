@@ -7,7 +7,7 @@ import { exportProject, type ExportOpts } from '../engine/exporter';
 import { openSink } from '../engine/sink';
 import { mediaRT, relink, isOffline, proxiesEnabled, setProxiesEnabled, onProxyChange } from '../media/media';
 import type { Engine } from '../engine/playback';
-import { gpuInfo } from '../engine/perf';
+import { gpuInfo, hostName, isLinux } from '../engine/perf';
 import { previewCache, type PlayMode } from '../engine/cache';
 
 // ------------------------------------------------------------------ modal
@@ -231,7 +231,11 @@ export function openAbout(engine: Engine) {
       line('Graphics', `${gpu.renderer || 'unknown'}${gpu.software ? '  (software drawing, no graphics card in use)' : ''}`),
       line('Processor', `${navigator.hardwareConcurrency || '?'} threads${mem ? `, ${mem}+ GB memory` : ''}`),
       line('Can play', `H.264 ${dec('video/mp4; codecs="avc1.640028"')} · HEVC ${dec('video/mp4; codecs="hvc1.1.6.L93.B0"')} · VP9 ${dec('video/webm; codecs="vp9"')}`),
-      line('Video encoder', 'VideoEncoder' in window ? 'available' : 'missing')),
+      line('Video encoder', 'VideoEncoder' in window ? 'available' : 'missing'),
+      line('System', hostName())),
+    ...(isLinux() && (dec('video/mp4; codecs="avc1.640028"') === 'no' || !('VideoEncoder' in window))
+      ? [h('div', { class: 'hint warn' }, 'This system cannot play or encode H.264 yet. Install the GStreamer plugins (gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad and gstreamer1.0-libav on Debian and Ubuntu), restart the editor, and check again. WebM export works without them.')]
+      : []),
     ...(gpu.software ? [h('div', { class: 'hint warn' }, 'This computer is drawing the preview on the processor because no graphics acceleration is available. The preview runs at a lower size to stay smooth. Export is not affected. Updating the graphics driver usually fixes this.')] : []),
     h('h4', null, 'Preview'), live,
     h('h4', null, 'Playback'),

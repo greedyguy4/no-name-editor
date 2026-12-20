@@ -1,6 +1,9 @@
-import { VERT_LAYER, VERT_FULL, FRAG_LAYER, FRAG_FAST, FRAG_COPY, genSource } from './shaders';
+import { VERT_LAYER, VERT_FULL, FRAG_LAYER, FRAG_FAST, FRAG_COPY, FRAG_ENH_DEN, FRAG_ENH_UP, FRAG_ENH_FIN, genSource } from './shaders';
 
 export type UVal = number | number[];
+
+/** Quality enhancer settings for one layer (see ENHANCE in the catalog). `t` is the clip-local time of this frame. */
+export interface EnhParams { scale: number; den: number; tmp: number; deb: number; det: number; ban: number; t: number; dt: number }
 
 export interface GPULayer {
   kind: 'tex' | 'gen' | 'adjust';
@@ -15,11 +18,14 @@ export interface GPULayer {
   lut?: { id: string; n: number; data?: Uint8Array } | null;
   gen?: { id: string; p: number[]; c1: number[]; c2: number[]; seed: number; time: number };
   u: Record<string, UVal>;             // uber-shader uniforms
+  enh?: EnhParams;                     // run the enhancer on the source before drawing ('tex' layers only)
 }
 
 interface Prog { p: WebGLProgram; loc: Map<string, WebGLUniformLocation>; ty: Map<string, number> }
 interface Target { tex: WebGLTexture; fbo: WebGLFramebuffer; w: number; h: number }
 interface TexEntry { t: WebGLTexture; w: number; h: number; hasMip: boolean; minMip: boolean; stamp: number }
+/** Temporal history for one enhanced layer: the last two denoised frames at source size. */
+interface EnhState { a: Target; b: Target; idx: number; t: number; w: number; h: number; hasCur: boolean; hasPrev: boolean; stamp: number }
 
 const ZERO = ['uBlur', 'uGlow', 'uSplit', 'uGlitch', 'uVhs', 'uPixel', 'uMirror', 'uWave', 'uInvert', 'uChroma', 'uExp', 'uCon', 'uSat', 'uVib', 'uTmp', 'uTnt',
   'uHi', 'uSh', 'uHue', 'uFade', 'uVig', 'uGrain', 'uSharp', 'uFlashT'];
@@ -62,6 +68,11 @@ export class Compositor {
   private frame = 0;
   private pw = 1; private ph = 1;
   private wantFloat: boolean;
+  private enhP: { den: Prog; up: Prog; fin: Prog } | null = null;
+  private enhFailed = false;
+  private enhT = new Map<string, Target>();      // scratch targets for the enhance passes, by role
+  private enhS = new Map<string, EnhState>();    // temporal history per enhanced layer
+  private maxTex = 4096;
   lost = false;
 
   constructor(readonly canvas: HTMLCanvasElement | OffscreenCanvas, opts: CompositorOpts = {}) {
@@ -72,6 +83,7 @@ export class Compositor {
     if (!gl) throw new Error('WebGL2 is not available on this device');
     this.gl = gl;
     this.wantFloat = !!opts.float;
+    this.maxTex = (gl.getParameter(gl.MAX_TEXTURE_SIZE) as number) || 4096;
     this.floatOK = !!gl.getExtension('EXT_color_buffer_float');
     gl.getExtension('EXT_color_buffer_half_float');
     gl.getExtension('OES_texture_float_linear');
@@ -218,12 +230,106 @@ export class Compositor {
 
   hasTexture(key: string): boolean { return (this.tex.get(key)?.w ?? 0) > 0; }
   /** Forget every texture (used between independent renders that share one renderer). */
-  dropAll() { for (const e of this.tex.values()) this.gl.deleteTexture(e.t); this.tex.clear(); }
-  dropTexture(key: string) { const e = this.tex.get(key); if (e) { this.gl.deleteTexture(e.t); this.tex.delete(key); } }
+  dropAll() {
+    for (const e of this.tex.values()) this.gl.deleteTexture(e.t);
+    this.tex.clear();
+    for (const k of [...this.enhS.keys()]) this.dropEnh(k);
+    for (const t of this.enhT.values()) this.freeTarget(t);
+    this.enhT.clear();
+  }
+  dropTexture(key: string) { const e = this.tex.get(key); if (e) { this.gl.deleteTexture(e.t); this.tex.delete(key); } this.dropEnh(key); }
+  private dropEnh(key: string) { const s = this.enhS.get(key); if (s) { this.freeTarget(s.a); this.freeTarget(s.b); this.enhS.delete(key); } }
 
   private evict() {
+    for (const [k, s] of this.enhS) if (s.stamp < this.frame - 90) this.dropEnh(k);
     if (this.tex.size <= 48) return;
     for (const [k, e] of this.tex) if (e.stamp < this.frame - 90) { this.gl.deleteTexture(e.t); this.tex.delete(k); }
+  }
+
+  // ----------------------------------------------------------------- enhance
+  private scratch(role: string, w: number, h: number): Target {
+    let t = this.enhT.get(role);
+    if (!t || t.w !== w || t.h !== h) { this.freeTarget(t); t = this.target(w, h, this.wantFloat && this.floatOK); this.enhT.set(role, t); }
+    return t;
+  }
+
+  /**
+   * Denoise (spatial + temporal) → edge-directed upscale → sharpen / deband, each only when needed.
+   * Returns the enhanced picture, or null when nothing has to change. The upscale stops at the size the layer is
+   * shown at in this output, so a 4x setting on a small preview costs nothing extra.
+   */
+  private enhance(L: GPULayer, e: TexEntry): { tex: WebGLTexture; w: number; h: number } | null {
+    if (this.enhFailed) return null;
+    const gl = this.gl;
+    if (!this.enhP) {
+      try { this.enhP = { den: this.program(VERT_FULL, FRAG_ENH_DEN), up: this.program(VERT_FULL, FRAG_ENH_UP), fin: this.program(VERT_FULL, FRAG_ENH_FIN) }; }
+      catch (err) { console.error('enhance shaders', err); this.enhFailed = true; return null; }
+    }
+    const P = L.enh!; const draft = this.draft;
+    const W0 = e.w, H0 = e.h;
+    const den = P.den, tmp = draft ? 0 : P.tmp, deb = P.deb, det = P.det, ban = P.ban;
+    const needDen = den > 0.001 || tmp > 0.001 || deb > 0.001;
+    const needFin = det > 0.001 || ban > 0.001;
+    // Layer sizes are in project pixels; the picture is drawn into a canvas that may be smaller (preview) or equal (export).
+    const k = this.W / Math.max(1, this.pw);
+    let s = draft ? 1 : Math.max(1, Math.min(P.scale, Math.max(Math.abs(L.sw) * k / W0, Math.abs(L.sh) * k / H0)));
+    s = Math.max(1, Math.min(s, Math.min(this.maxTex, 8192) / Math.max(W0, H0), Math.sqrt(16_777_216 / (W0 * H0))));
+    const up = s > 1.02;
+    const ow = up ? Math.round(W0 * s) : W0, oh = up ? Math.round(H0 * s) : H0;
+    if (!needDen && !up && !needFin) return null;
+
+    const f = this.wantFloat && this.floatOK;
+    const pr = this.enhP;
+    const bind = (t: Target) => { gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo); gl.viewport(0, 0, t.w, t.h); };
+    gl.disable(gl.BLEND);
+    let stage: { tex: WebGLTexture; w: number; h: number } = { tex: e.t, w: W0, h: H0 };
+
+    if (needDen) {
+      let dst: Target; let prev: Target | null = null;
+      if (tmp > 0.001) {
+        let st = this.enhS.get(L.key);
+        if (!st || st.w !== W0 || st.h !== H0) {
+          if (st) this.dropEnh(L.key);
+          if (this.enhS.size >= 4) { let old = ''; let os = Infinity; for (const [k, v] of this.enhS) if (v.stamp < os) { os = v.stamp; old = k; } this.dropEnh(old); }
+          st = { a: this.target(W0, H0, f), b: this.target(W0, H0, f), idx: 0, t: -1e9, w: W0, h: H0, hasCur: false, hasPrev: false, stamp: this.frame };
+          this.enhS.set(L.key, st);
+        }
+        st.stamp = this.frame;
+        const cur = () => (st!.idx === 0 ? st!.a : st!.b), other = () => (st!.idx === 0 ? st!.b : st!.a);
+        if (st.hasCur && Math.abs(P.t - st.t) < 1e-6) { dst = cur(); prev = st.hasPrev ? other() : null; }      // same frame again
+        else if (st.hasCur && P.t > st.t && P.t - st.t <= P.dt * 2.5) { prev = cur(); st.idx = 1 - st.idx; dst = cur(); st.hasPrev = true; }   // next frame
+        else { dst = cur(); prev = null; st.hasPrev = false; }                                                  // seek: start over
+        st.t = P.t; st.hasCur = true;
+      } else dst = this.scratch('d', W0, H0);
+      bind(dst);
+      gl.useProgram(pr.den.p);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, e.t);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, prev ? prev.tex : this.dummy2d);
+      this.setU(pr.den, 'uTex', 0); this.setU(pr.den, 'uPrev', 1);
+      this.setU(pr.den, 'uDen', den); this.setU(pr.den, 'uTmp', tmp); this.setU(pr.den, 'uDeb', deb);
+      this.setU(pr.den, 'uHasPrev', prev ? 1 : 0); this.setU(pr.den, 'uR', draft ? 1 : 2);
+      this.drawQuad();
+      stage = { tex: dst.tex, w: W0, h: H0 };
+    }
+    if (up) {
+      const dst = this.scratch('u', ow, oh);
+      bind(dst);
+      gl.useProgram(pr.up.p);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stage.tex);
+      this.setU(pr.up, 'uTex', 0); this.setU(pr.up, 'uSrc', [W0, H0]); this.setU(pr.up, 'uOut', [ow, oh]);
+      this.drawQuad();
+      stage = { tex: dst.tex, w: ow, h: oh };
+    }
+    if (needFin) {
+      const dst = this.scratch('f', stage.w, stage.h);
+      bind(dst);
+      gl.useProgram(pr.fin.p);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stage.tex);
+      this.setU(pr.fin, 'uTex', 0); this.setU(pr.fin, 'uDet', det); this.setU(pr.fin, 'uBan', ban);
+      this.drawQuad();
+      stage = { tex: dst.tex, w: stage.w, h: stage.h };
+    }
+    return stage;
   }
 
   private lutTexture(l: NonNullable<GPULayer['lut']>): WebGLTexture | null {
@@ -291,7 +397,10 @@ export class Compositor {
     let tw = L.w, th = L.h, flip = 0;
     if (L.kind === 'gen') { srcTex = this.renderGen(L); tw = this.W; th = this.H; }
     else if (L.kind === 'adjust') { srcTex = this.back.tex; tw = this.W; th = this.H; flip = 1; }
-    else { const e = this.getTexture(L); srcTex = e?.t ?? null; }
+    else {
+      const e = this.getTexture(L); srcTex = e?.t ?? null;
+      if (e && L.enh) { const r = this.enhance(L, e); if (r) { srcTex = r.tex; tw = r.w; th = r.h; } }
+    }
     if (!srcTex) return;
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.acc.fbo);
@@ -359,6 +468,9 @@ export class Compositor {
     for (const t of this.luts.values()) gl.deleteTexture(t);
     this.tex.clear(); this.luts.clear();
     this.freeTarget(this.acc); this.freeTarget(this.back); this.freeTarget(this.genT);
+    for (const k of [...this.enhS.keys()]) this.dropEnh(k);
+    for (const t of this.enhT.values()) this.freeTarget(t);
+    this.enhT.clear();
     gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
 }

@@ -490,7 +490,7 @@ export class Timeline {
     if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(RULER_H * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(RULER_H * dpr); }
     cv.style.width = w + 'px'; cv.style.height = RULER_H + 'px';
     const g = cv.getContext('2d')!; g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, w, RULER_H);
-    const css = getComputedStyle(this.el); const dim = css.getPropertyValue('--dim').trim() || '#888', line = css.getPropertyValue('--line').trim() || '#333', acc = css.getPropertyValue('--signal').trim() || '#f0a63a';
+    const css = getComputedStyle(this.el); const dim = css.getPropertyValue('--dim').trim() || '#888', line = css.getPropertyValue('--line').trim() || '#333', acc = css.getPropertyValue('--time').trim() || '#ff7a2e';
     const z = this.z; const off = this.scroller.scrollLeft; const t0 = off / z, t1 = (off + w) / z;
     const steps = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800];
     const major = steps.find(s => s * z >= 90) ?? 3600; const minor = major / (major >= 60 ? 6 : major >= 10 ? 5 : major >= 1 ? 5 : 5);

@@ -60,7 +60,7 @@ export class App {
   private topbar(): HTMLElement {
     this.nameIn = h('input', { class: 'proj-name', value: store.project.name, spellcheck: false, title: 'Project name',
       oninput: () => store.setName(this.nameIn.value), onkeydown: (e: KeyboardEvent) => { e.stopPropagation(); if (e.key === 'Enter') this.nameIn.blur(); } });
-    const file = btn('File', { icon: 'folder', class: 'ghost', onclick: e => {
+    const file = btn('File', { class: 'ghost', onclick: e => {
       const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
       contextMenu(r.left, r.bottom + 4, [
         { label: 'New project', icon: 'plus', onclick: () => this.newProject() },
@@ -82,7 +82,7 @@ export class App {
     return h('header', { class: 'topbar' },
       h('div', { class: 'logo' }, 'No name editor'),
       file, this.nameIn, h('span', { class: 'grow' }), this.proxyChip(), seg,
-      btn('Export', { icon: 'download', class: 'primary', title: 'Export video (Ctrl+E)', onclick: () => openExport(() => this.engine.pause()) }));
+      btn('Export', { class: 'primary', title: 'Export video (Ctrl+E)', onclick: () => openExport(() => this.engine.pause()) }));
   }
 
   /** Small status shown while smooth-preview copies of heavy clips are being made in the background. */

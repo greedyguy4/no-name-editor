@@ -219,10 +219,19 @@ export function buildLayers(p: Project, t: number, prov: Provider): GPULayer[] {
     let lut: GPULayer['lut'] = null;
     if (c.lut) { const l = prov.lut(c.lut); if (l) lut = { id: c.lut, n: l.n, data: l.data }; }
 
+    let enh: GPULayer['enh'];
+    if ((c.kind === 'video' || c.kind === 'image') && fxOn('enhance')) {
+      enh = {
+        scale: fv('enhance', 'scale'), den: fv('enhance', 'den'), tmp: c.kind === 'video' ? fv('enhance', 'tmp') : 0,
+        deb: fv('enhance', 'deb'), det: fv('enhance', 'det'), ban: fv('enhance', 'ban'),
+        t: t, dt: 1 / Math.max(1, p.fps),
+      };
+    }
+
     out.push({
       kind, key, src, w: tw, h: th, cx, cy, sw, sh, rot: (rot * Math.PI) / 180,
       blendMode: kind === 'adjust' ? 0 : BLEND_MODE[c.blend] ?? 0,
-      mip: blur > 0 || glow > 0, lut, gen, u,
+      mip: blur > 0 || glow > 0, lut, gen, u, enh,
     });
   }
   void lerp;

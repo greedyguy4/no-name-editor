@@ -36,7 +36,7 @@ export class Library {
   constructor() {
     this.fileInput = h('input', { type: 'file', multiple: true, accept: 'video/*,audio/*,image/*,.cube,.mkv,.mov', style: 'display:none', onchange: () => this.pickFiles() });
     const tabs = h('div', { class: 'tabs' }, ...TABS.map(t => {
-      const b = h('button', { class: 'tab', title: t.label, onclick: () => this.setTab(t.id) }, icon(t.icon, 16), h('span', null, t.label));
+      const b = h('button', { class: 'tab', title: t.label, onclick: () => this.setTab(t.id) }, t.label);
       this.tabBtns.set(t.id, b); return b;
     }));
     this.body = h('div', { class: 'lib-body' });
