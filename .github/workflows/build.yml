@@ -1,13 +1,21 @@
 name: Build installers
 
 # Run it from the Actions tab (Run workflow), or push a tag like v0.1.0.
-# Linux and Android always build. Windows builds too, unless you untick it when running by hand
-# or end the tag name with -nowin (for example v0.2.0-nowin).
+# Pushing a tag builds everything, except Windows when the tag name ends with -nowin (for example v0.2.0-nowin).
+# Running by hand lets you tick each platform on or off.
 on:
   workflow_dispatch:
     inputs:
       windows:
-        description: Also build the Windows installers
+        description: Build the Windows installers
+        type: boolean
+        default: true
+      linux:
+        description: Build the Linux packages
+        type: boolean
+        default: true
+      android:
+        description: Build the Android APK
         type: boolean
         default: true
   push:
@@ -35,7 +43,8 @@ jobs:
             src-tauri/target/release/no-name-editor.exe
 
   linux:
-    runs-on: ubuntu-22.04
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.linux }}
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -61,6 +70,7 @@ jobs:
             src-tauri/target/release/bundle/rpm/*.rpm
 
   android:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.android }}
     runs-on: ubuntu-latest
     env:
       NDK_VERSION: 27.2.12479018
