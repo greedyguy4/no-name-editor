@@ -1,9 +1,14 @@
-import { VERT_LAYER, VERT_FULL, FRAG_LAYER, FRAG_FAST, FRAG_COPY, FRAG_ENH_DEN, FRAG_ENH_UP, FRAG_ENH_FIN, genSource } from './shaders';
+import { VERT_LAYER, VERT_FULL, FRAG_LAYER, FRAG_FAST, FRAG_COPY, FRAG_ENH_DEN, FRAG_ENH_UP, FRAG_ENH_DOWN, FRAG_ENH_GAUSS, FRAG_ENH_FIN, genSource } from './shaders';
 
 export type UVal = number | number[];
 
 /** Quality enhancer settings for one layer (see ENHANCE in the catalog). `t` is the clip-local time of this frame. */
-export interface EnhParams { scale: number; den: number; tmp: number; deb: number; det: number; ban: number; t: number; dt: number }
+export interface EnhParams {
+  scale: number; den: number; tmp: number; deb: number; ban: number;        // resolution and clean-up
+  det: number; dbl: number; clr: number;                                    // sharpen, deblur, clarity
+  shd: number; hil: number; vib: number; gra: number;                       // light recovery (shadows, highlights), vibrance, grain
+  t: number; dt: number;
+}
 
 export interface GPULayer {
   kind: 'tex' | 'gen' | 'adjust';
@@ -68,7 +73,7 @@ export class Compositor {
   private frame = 0;
   private pw = 1; private ph = 1;
   private wantFloat: boolean;
-  private enhP: { den: Prog; up: Prog; fin: Prog } | null = null;
+  private enhP: { den: Prog; up: Prog; down: Prog; gauss: Prog; fin: Prog } | null = null;
   private enhFailed = false;
   private enhT = new Map<string, Target>();      // scratch targets for the enhance passes, by role
   private enhS = new Map<string, EnhState>();    // temporal history per enhanced layer
@@ -254,22 +259,29 @@ export class Compositor {
   }
 
   /**
-   * Denoise (spatial + temporal) → edge-directed upscale → sharpen / deband, each only when needed.
-   * Returns the enhanced picture, or null when nothing has to change. The upscale stops at the size the layer is
-   * shown at in this output, so a 4x setting on a small preview costs nothing extra.
+   * Clean-up (denoise, temporal) → edge-directed upscale → smooth base layer → deband / deblur / sharpen / light / clarity /
+   * vibrance / grain, each only when needed. Returns the enhanced picture, or null when nothing has to change. The upscale
+   * stops at the size the layer is shown at in this output, so a 4x setting on a small preview costs nothing extra.
    */
   private enhance(L: GPULayer, e: TexEntry): { tex: WebGLTexture; w: number; h: number } | null {
     if (this.enhFailed) return null;
     const gl = this.gl;
     if (!this.enhP) {
-      try { this.enhP = { den: this.program(VERT_FULL, FRAG_ENH_DEN), up: this.program(VERT_FULL, FRAG_ENH_UP), fin: this.program(VERT_FULL, FRAG_ENH_FIN) }; }
-      catch (err) { console.error('enhance shaders', err); this.enhFailed = true; return null; }
+      try {
+        this.enhP = {
+          den: this.program(VERT_FULL, FRAG_ENH_DEN), up: this.program(VERT_FULL, FRAG_ENH_UP), down: this.program(VERT_FULL, FRAG_ENH_DOWN),
+          gauss: this.program(VERT_FULL, FRAG_ENH_GAUSS), fin: this.program(VERT_FULL, FRAG_ENH_FIN),
+        };
+      } catch (err) { console.error('enhance shaders', err); this.enhFailed = true; return null; }
     }
     const P = L.enh!; const draft = this.draft;
     const W0 = e.w, H0 = e.h;
-    const den = P.den, tmp = draft ? 0 : P.tmp, deb = P.deb, det = P.det, ban = P.ban;
+    const den = P.den, tmp = draft ? 0 : P.tmp, deb = P.deb;
+    const det = P.det, ban = P.ban, dbl = P.dbl, vib = P.vib;
+    const clr = draft ? 0 : P.clr, shd = draft ? 0 : P.shd, hil = draft ? 0 : P.hil, gra = P.gra;
     const needDen = den > 0.001 || tmp > 0.001 || deb > 0.001;
-    const needFin = det > 0.001 || ban > 0.001;
+    const needBase = clr > 0.001 || shd > 0.001 || hil > 0.001;
+    const needFin = needBase || det > 0.001 || ban > 0.001 || dbl > 0.001 || vib > 0.001 || gra > 0.001;
     // Layer sizes are in project pixels; the picture is drawn into a canvas that may be smaller (preview) or equal (export).
     const k = this.W / Math.max(1, this.pw);
     let s = draft ? 1 : Math.max(1, Math.min(P.scale, Math.max(Math.abs(L.sw) * k / W0, Math.abs(L.sh) * k / H0)));
@@ -307,7 +319,9 @@ export class Compositor {
       gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, prev ? prev.tex : this.dummy2d);
       this.setU(pr.den, 'uTex', 0); this.setU(pr.den, 'uPrev', 1);
       this.setU(pr.den, 'uDen', den); this.setU(pr.den, 'uTmp', tmp); this.setU(pr.den, 'uDeb', deb);
-      this.setU(pr.den, 'uHasPrev', prev ? 1 : 0); this.setU(pr.den, 'uR', draft ? 1 : 2);
+      this.setU(pr.den, 'uHasPrev', prev ? 1 : 0);
+      this.setU(pr.den, 'uR', draft ? 1 : den > 0.55 ? 3 : 2);          // how far to look for matching patches
+      this.setU(pr.den, 'uSR', draft ? 0 : 2);                           // how far a pixel may have moved between frames
       this.drawQuad();
       stage = { tex: dst.tex, w: W0, h: H0 };
     }
@@ -321,11 +335,34 @@ export class Compositor {
       stage = { tex: dst.tex, w: ow, h: oh };
     }
     if (needFin) {
+      let base: WebGLTexture = this.dummy2d;
+      if (needBase) {
+        // A smooth copy at a quarter of the size: the picture's large-scale light, which light recovery and clarity work against.
+        const qw = Math.max(2, Math.ceil(stage.w / 4)), qh = Math.max(2, Math.ceil(stage.h / 4));
+        const q0 = this.scratch('q0', qw, qh), q1 = this.scratch('q1', qw, qh);
+        bind(q0);
+        gl.useProgram(pr.down.p);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stage.tex);
+        this.setU(pr.down, 'uTex', 0);
+        this.drawQuad();
+        const sig = Math.max(1.5, Math.min(4.5, 0.016 * Math.min(qw, qh)));
+        const rad = Math.min(14, Math.ceil(sig * 3));
+        gl.useProgram(pr.gauss.p);
+        this.setU(pr.gauss, 'uTex', 0); this.setU(pr.gauss, 'uSig', sig); this.setU(pr.gauss, 'uRad', rad);
+        bind(q1); gl.bindTexture(gl.TEXTURE_2D, q0.tex); this.setU(pr.gauss, 'uDir', [1, 0]); this.drawQuad();
+        bind(q0); gl.bindTexture(gl.TEXTURE_2D, q1.tex); this.setU(pr.gauss, 'uDir', [0, 1]); this.drawQuad();
+        base = q0.tex;
+      }
       const dst = this.scratch('f', stage.w, stage.h);
       bind(dst);
       gl.useProgram(pr.fin.p);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stage.tex);
-      this.setU(pr.fin, 'uTex', 0); this.setU(pr.fin, 'uDet', det); this.setU(pr.fin, 'uBan', ban);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, base);
+      this.setU(pr.fin, 'uTex', 0); this.setU(pr.fin, 'uBase', 1);
+      this.setU(pr.fin, 'uDet', det); this.setU(pr.fin, 'uBan', ban); this.setU(pr.fin, 'uDbl', dbl);
+      this.setU(pr.fin, 'uClr', clr); this.setU(pr.fin, 'uShd', shd); this.setU(pr.fin, 'uHil', hil);
+      this.setU(pr.fin, 'uVib', vib); this.setU(pr.fin, 'uGra', gra);
+      this.setU(pr.fin, 'uSeed', Math.round(P.t / Math.max(1e-6, P.dt)) % 997);
       this.drawQuad();
       stage = { tex: dst.tex, w: stage.w, h: stage.h };
     }

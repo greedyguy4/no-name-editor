@@ -223,7 +223,8 @@ export function buildLayers(p: Project, t: number, prov: Provider): GPULayer[] {
     if ((c.kind === 'video' || c.kind === 'image') && fxOn('enhance')) {
       enh = {
         scale: fv('enhance', 'scale'), den: fv('enhance', 'den'), tmp: c.kind === 'video' ? fv('enhance', 'tmp') : 0,
-        deb: fv('enhance', 'deb'), det: fv('enhance', 'det'), ban: fv('enhance', 'ban'),
+        deb: fv('enhance', 'deb'), ban: fv('enhance', 'ban'), det: fv('enhance', 'det'), dbl: fv('enhance', 'dbl'), clr: fv('enhance', 'clr'),
+        shd: fv('enhance', 'shd'), hil: fv('enhance', 'hil'), vib: fv('enhance', 'vib'), gra: fv('enhance', 'gra'),
         t: t, dt: 1 / Math.max(1, p.fps),
       };
     }

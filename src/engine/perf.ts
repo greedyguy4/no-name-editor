@@ -18,6 +18,19 @@ export const LEVELS: Level[] = [
 export interface GpuInfo { renderer: string; vendor: string; software: boolean; version: string; maxTex: number }
 let cached: GpuInfo | null = null;
 
+/** The last reason the rendered preview could not be used (shown in diagnostics so a problem can be reported precisely). */
+let previewIssue = '';
+export const setPreviewIssue = (why: string) => { previewIssue = why; };
+export const getPreviewIssue = () => previewIssue;
+/** A short, plain explanation for a preview failure code. */
+export function previewIssueText(why: string): string {
+  if (/blocked/i.test(why)) return 'the system blocked playback until you press play again';
+  if (/timeout/i.test(why)) return 'the video decoder took too long to start';
+  if (/webgl/i.test(why)) return 'WebGL 2 is not available in the render worker';
+  if (/render/i.test(why)) return 'a preview section could not be drawn';
+  return '';
+}
+
 const SOFT = /swiftshader|llvmpipe|softpipe|software|basic render|microsoft basic|lavapipe|mesa offscreen/i;
 
 export function gpuInfo(gl: WebGL2RenderingContext): GpuInfo {

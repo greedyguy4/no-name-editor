@@ -46,60 +46,81 @@ void main(){
   vec2 hs = (hi-lo)*0.5;
   vec2 q = abs(pp-(lo+hi)*0.5) - hs + uCorner;
   float sd = length(max(q,0.0)) + min(max(q.x,q.y),0.0) - uCorner;
-  float k = clamp(-sd/max(uFeather,1.0), 0.0, 1.0) * uOpacity;
+  float k = clamp((0.5 - sd)/max(uFeather,1.0), 0.0, 1.0) * uOpacity;
   oCol = vec4(col.rgb*k, col.a*k);
 }`;
 
 // ------------------------------------------------------------------ enhance
-// Three small passes that run on a clip's own pixels before the layer shader. Every pass reads with texelFetch and
+// A short chain of passes that runs on a clip's own pixels before the layer shader. Every pass reads with texelFetch and
 // writes the same orientation it reads (row 0 = top of the picture), so the result drops straight into the layer draw.
+//   1  clean-up (source size)  patch-based denoise, block-aware, motion-compensated temporal filter
+//   2  upscale (output size)   edge-directed Lanczos
+//   3  base layer (¼ size)     a smooth copy of the picture used by clarity and light recovery
+//   4  finish (output size)    deband, deblur / sharpen, light recovery, clarity, vibrance, grain
 
-/** Pass 1 (source size): edge-preserving denoise in YCoCg, blocking-aware cleanup and a motion-adaptive temporal filter. */
+/** Pass 1 (source size). Non-local-means denoise in YCoCg: every pixel is averaged with pixels around it whose 3x3
+ *  neighbourhood looks the same, so flat areas and noise are smoothed while edges and texture keep their shape. Chroma is
+ *  cleaned harder than luma. Near the 8 px block grid of compressed video the noise estimate rises, which hides blocking.
+ *  The temporal part looks for each pixel in the previous cleaned frame inside a small window, so slow pans and moving
+ *  subjects still get averaged over time without ghosting. */
 export const FRAG_ENH_DEN = `#version 300 es
 precision highp float;
 uniform sampler2D uTex; uniform sampler2D uPrev;
-uniform float uDen; uniform float uTmp; uniform float uDeb; uniform float uHasPrev; uniform int uR;
+uniform float uDen; uniform float uTmp; uniform float uDeb; uniform float uHasPrev; uniform int uR; uniform int uSR;
 out vec4 oCol;
+ivec2 SZ;
 vec3 ycc(vec3 c){ return vec3(0.25*c.r + 0.5*c.g + 0.25*c.b, 0.5*c.r - 0.5*c.b, -0.25*c.r + 0.5*c.g - 0.25*c.b); }
 vec3 rgb(vec3 y){ return vec3(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z); }
+vec3 F(ivec2 p){ return ycc(texelFetch(uTex, clamp(p, ivec2(0), SZ - 1), 0).rgb); }
+float PY(ivec2 p){ return dot(texelFetch(uPrev, clamp(p, ivec2(0), SZ - 1), 0).rgb, vec3(0.299, 0.587, 0.114)); }
 void main(){
-  ivec2 sz = textureSize(uTex, 0);
+  SZ = textureSize(uTex, 0);
   ivec2 ip = ivec2(gl_FragCoord.xy);
-  vec4 c = texelFetch(uTex, ip, 0);
-  vec3 res = c.rgb;
+  vec4 c0 = texelFetch(uTex, ip, 0);
+  vec3 res = c0.rgb;
   float dn = max(uDen, uDeb*0.5);
+  float sg = mix(0.006, 0.085, dn);
   if (dn > 0.001){
-    // Each neighbour is compared with the quieter 3x3 mean and with the centre pixel, and the closer of the two counts.
-    // The mean alone would erase one-pixel lines (it sits far from them); the centre alone collapses on noisy pixels.
-    vec3 m = vec3(0.0);
-    for (int j=-1;j<=1;j++) for (int i=-1;i<=1;i++) m += ycc(texelFetch(uTex, clamp(ip+ivec2(i,j), ivec2(0), sz-1), 0).rgb);
-    m /= 9.0;
     vec2 g = abs(mod(vec2(ip) + 4.0, 8.0) - 4.0);                       // distance to the nearest 8 px block line
     float blk = max(1.0 - smoothstep(0.5, 2.0, g.x), 1.0 - smoothstep(0.5, 2.0, g.y));
-    float sY = mix(0.012, 0.16, dn) * (1.0 + uDeb*blk*2.5);
-    float sC = sY * (2.2 + uDeb*blk);
-    float ss = 0.9 + dn*1.1;
-    vec3 cy = ycc(c.rgb);
+    sg *= 1.0 + uDeb*blk*2.5;
+    vec3 iv = vec3(1.0, 0.3, 0.3)/(sg*sg);                              // chroma tolerates 1.8x the noise before it counts as different
+    vec3 P[9];
+    for (int k=0;k<9;k++) P[k] = F(ip + ivec2(k%3 - 1, k/3 - 1));
     vec3 acc = vec3(0.0); float wsum = 0.0;
-    for (int j=-2;j<=2;j++) for (int i=-2;i<=2;i++){
+    for (int j=-3;j<=3;j++) for (int i=-3;i<=3;i++){
       if (abs(i) > uR || abs(j) > uR) continue;
-      vec3 n = ycc(texelFetch(uTex, clamp(ip+ivec2(i,j), ivec2(0), sz-1), 0).rgb);
-      vec3 dm = n - m, dc = n - cy;
-      float em = dm.x*dm.x/(2.0*sY*sY) + (dm.y*dm.y + dm.z*dm.z)/(2.0*sC*sC);
-      float ec = dc.x*dc.x/(2.0*sY*sY) + (dc.y*dc.y + dc.z*dc.z)/(2.0*sC*sC);
-      float w = exp(-float(i*i + j*j)/(2.0*ss*ss) - min(em, ec));
-      acc += n*w; wsum += w;
+      ivec2 q = ip + ivec2(i, j);
+      float d = 0.0;
+      for (int k=0;k<9;k++){ vec3 e = P[k] - F(q + ivec2(k%3 - 1, k/3 - 1)); d += dot(e*e, iv); }
+      d *= 1.0/27.0;                                                    // mean squared difference per sample, in noise units
+      float w = exp(-max(d - 1.2, 0.0)*1.1 - float(i*i + j*j)*0.04);
+      acc += F(q)*w; wsum += w;
     }
-    res = mix(res, rgb(acc/max(wsum, 1e-6)), clamp(dn*2.0, 0.0, 1.0));
+    res = rgb(acc/max(wsum, 1e-6));
   }
   if (uTmp > 0.001 && uHasPrev > 0.5){
-    vec3 p = texelFetch(uPrev, ip, 0).rgb;
-    vec3 d = ycc(res) - ycc(p);
-    float diff = sqrt(2.0*d.x*d.x + d.y*d.y + d.z*d.z);
-    float sT = mix(0.015, 0.09, uTmp);
-    res = mix(res, p, uTmp*0.85*exp(-diff*diff/(2.0*sT*sT)));          // moving areas keep the new frame
+    float sT = max(sg, 0.008 + 0.03*uTmp);
+    float it = 1.0/(sT*sT);
+    float Y0[5]; vec3 s0 = F(ip);
+    Y0[0] = s0.x; Y0[1] = F(ip + ivec2(-1, 0)).x; Y0[2] = F(ip + ivec2(1, 0)).x; Y0[3] = F(ip + ivec2(0, -1)).x; Y0[4] = F(ip + ivec2(0, 1)).x;
+    ivec2 best = ivec2(0); float bd = 1e9;
+    for (int j=-2;j<=2;j++) for (int i=-2;i<=2;i++){
+      if (abs(i) > uSR || abs(j) > uSR) continue;
+      ivec2 q = ip + ivec2(i, j);
+      float e0 = Y0[0] - PY(q), e1 = Y0[1] - PY(q + ivec2(-1, 0)), e2 = Y0[2] - PY(q + ivec2(1, 0)), e3 = Y0[3] - PY(q + ivec2(0, -1)), e4 = Y0[4] - PY(q + ivec2(0, 1));
+      float d = (e0*e0 + e1*e1 + e2*e2 + e3*e3 + e4*e4)*0.2*it + float(i*i + j*j)*0.06;   // small bias towards "didn't move"
+      if (d < bd){ bd = d; best = ivec2(i, j); }
+    }
+    vec3 p = texelFetch(uPrev, clamp(ip + best, ivec2(0), SZ - 1), 0).rgb;
+    vec3 dd = ycc(res) - ycc(p);
+    float diff = sqrt(2.0*dd.x*dd.x + dd.y*dd.y + dd.z*dd.z);
+    float sC = mix(0.015, 0.09, uTmp);
+    float w = uTmp*0.88*exp(-max(bd - 1.6, 0.0)*0.45)*exp(-diff*diff/(2.0*sC*sC));
+    if (uSR > 0 && (abs(best.x) == uSR || abs(best.y) == uSR)) w *= 0.45;      // best match on the window's edge: the real motion is probably larger
+    res = mix(res, p, w);
   }
-  oCol = vec4(res, c.a);
+  oCol = vec4(res, c0.a);
 }`;
 
 /** Pass 2 (output size): edge-directed Lanczos. The kernel is stretched along an edge and narrowed across it, and the
@@ -144,15 +165,49 @@ void main(){
   oCol = clamp(r, mn, mx);
 }`;
 
-/** Pass 3 (output size): flat-area deband, contrast-adaptive sharpen with a halo limit, then a touch of dither. */
+/** Pass 3a (¼ size): 4x4 box average of the picture. */
+export const FRAG_ENH_DOWN = `#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+out vec4 oCol;
+void main(){
+  ivec2 sz = textureSize(uTex, 0);
+  ivec2 b = ivec2(gl_FragCoord.xy)*4;
+  vec3 a = vec3(0.0);
+  for (int j=0;j<4;j++) for (int i=0;i<4;i++) a += texelFetch(uTex, clamp(b + ivec2(i, j), ivec2(0), sz - 1), 0).rgb;
+  oCol = vec4(a/16.0, 1.0);
+}`;
+
+/** Pass 3b (¼ size): one direction of a Gaussian blur. Run twice, horizontal then vertical. */
+export const FRAG_ENH_GAUSS = `#version 300 es
+precision highp float;
+uniform sampler2D uTex; uniform vec2 uDir; uniform float uSig; uniform int uRad;
+out vec4 oCol;
+void main(){
+  ivec2 sz = textureSize(uTex, 0);
+  ivec2 ip = ivec2(gl_FragCoord.xy);
+  vec3 a = vec3(0.0); float ws = 0.0;
+  for (int i=-14;i<=14;i++){
+    if (abs(i) > uRad) continue;
+    float w = exp(-float(i*i)/(2.0*uSig*uSig));
+    a += texelFetch(uTex, clamp(ip + ivec2(vec2(float(i))*uDir), ivec2(0), sz - 1), 0).rgb*w; ws += w;
+  }
+  oCol = vec4(a/ws, 1.0);
+}`;
+
+/** Pass 4 (output size): deband, then deblur + contrast-adaptive sharpen with a halo limit, then light recovery and
+ *  clarity from the smooth base layer, vibrance, grain and a touch of dither. */
 export const FRAG_ENH_FIN = `#version 300 es
 precision highp float;
-uniform sampler2D uTex; uniform float uDet; uniform float uBan;
+uniform sampler2D uTex; uniform sampler2D uBase;
+uniform float uDet; uniform float uBan; uniform float uDbl; uniform float uClr; uniform float uShd; uniform float uHil; uniform float uVib; uniform float uGra; uniform float uSeed;
 out vec4 oCol;
+const vec3 LW = vec3(0.299, 0.587, 0.114);
 float h21(vec2 p){ vec3 p3 = fract(vec3(p.xyx)*.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y)*p3.z); }
 void main(){
   ivec2 sz = textureSize(uTex, 0);
   ivec2 ip = ivec2(gl_FragCoord.xy);
+  vec2 uv = (gl_FragCoord.xy)/vec2(sz);
   vec4 e4 = texelFetch(uTex, ip, 0);
   vec3 e = e4.rgb;
   if (uBan > 0.001){
@@ -169,21 +224,68 @@ void main(){
     e = mix(e, acc/n, min(1.0, uBan*1.2));
   }
   vec3 res = e;
-  if (uDet > 0.001){
+  if (uDet > 0.001 || uDbl > 0.001){
     vec3 a = texelFetch(uTex, clamp(ip + ivec2(0, -1), ivec2(0), sz - 1), 0).rgb;
     vec3 b = texelFetch(uTex, clamp(ip + ivec2(-1, 0), ivec2(0), sz - 1), 0).rgb;
     vec3 c = texelFetch(uTex, clamp(ip + ivec2(1, 0), ivec2(0), sz - 1), 0).rgb;
     vec3 d = texelFetch(uTex, clamp(ip + ivec2(0, 1), ivec2(0), sz - 1), 0).rgb;
     vec3 mn = min(min(min(a, b), min(c, d)), e), mx = max(max(max(a, b), max(c, d)), e);
-    vec3 amp = sqrt(clamp(min(mn, 1.0 - mx)/max(mx, vec3(1e-4)), 0.0, 1.0));
-    vec3 w = amp*(-1.0/mix(8.0, 5.0, uDet));
-    vec3 sharp = (e + w*(a + b + c + d))/(1.0 + 4.0*w);
-    res = mix(e, sharp, smoothstep(0.0, 0.15, uDet));
-    res += (e - (a + b + c + d)*0.25)*uDet*0.6;                         // extra fine detail
-    res = clamp(res, mn - 0.02, mx + 0.02);                              // no halos
+    if (uDet > 0.001){
+      vec3 amp = sqrt(clamp(min(mn, 1.0 - mx)/max(mx, vec3(1e-4)), 0.0, 1.0));
+      vec3 w = amp*(-1.0/mix(8.0, 5.0, uDet));
+      vec3 sharp = (e + w*(a + b + c + d))/(1.0 + 4.0*w);
+      res = mix(e, sharp, smoothstep(0.0, 0.15, uDet));
+      res += (e - (a + b + c + d)*0.25)*uDet*0.6;                       // extra fine detail
+      res = clamp(res, mn - 0.02, mx + 0.02);                            // no halos
+    }
+    if (uDbl > 0.001){
+      // Soft footage: undo a small blur by boosting what a 2 px wide blur removes, but never past the local range.
+      vec3 s = vec3(0.0);
+      for (int k=0;k<8;k++){
+        float an = float(k)*0.78539816;
+        s += texelFetch(uTex, clamp(ip + ivec2(floor(vec2(cos(an), sin(an))*2.0 + 0.5)), ivec2(0), sz - 1), 0).rgb;
+      }
+      s *= 0.125;
+      vec3 lo = min(mn, s), hi = max(mx, s);
+      res += (res - mix(s, (a + b + c + d)*0.25, 0.4))*uDbl*1.6;
+      float rng = 0.04 + 0.06*uDbl;
+      res = clamp(res, lo - rng, hi + rng);
+    }
+  }
+  if (uClr > 0.001 || uShd > 0.001 || uHil > 0.001){
+    vec3 bs = texture(uBase, uv).rgb;
+    float Lb = dot(bs, LW);
+    if (uShd > 0.001 || uHil > 0.001){
+      float lift = uShd*0.34*pow(1.0 - Lb, 2.4);
+      float drop = uHil*0.30*pow(Lb, 2.2);
+      float Lb2 = clamp(Lb + lift - drop, 0.0, 1.0);
+      float gain = clamp((Lb2 + 0.02)/(Lb + 0.02), 0.5, 2.5);
+      res = res*gain + (Lb2 - Lb)*0.3;
+    }
+    if (uClr > 0.001){
+      float d = dot(res, LW) - Lb;
+      float lim = exp(-d*d/(2.0*0.09*0.09));                             // gentle on strong edges so they don't grow halos
+      float mid = 1.0 - 0.7*pow(abs(2.0*Lb - 1.0), 2.0);
+      res += d*uClr*1.15*lim*mid;
+    }
+  }
+  if (uVib > 0.001){
+    float mx2 = max(res.r, max(res.g, res.b)), mn2 = min(res.r, min(res.g, res.b));
+    float sat = (mx2 - mn2)/max(mx2, 1e-3);
+    float t = (res.g - res.b)/max(res.r - res.b, 1e-3);
+    float skin = (res.r >= res.g && res.g >= res.b) ? smoothstep(0.12, 0.3, t)*(1.0 - smoothstep(0.62, 0.85, t))*smoothstep(0.12, 0.25, sat)*(1.0 - smoothstep(0.55, 0.8, sat)) : 0.0;
+    float k = uVib*(1.0 - sat)*(1.0 - 0.65*skin);
+    res = mix(vec3(dot(res, LW)), res, 1.0 + k*1.1);
+  }
+  if (uGra > 0.001){
+    float Lc = dot(res, LW);
+    float cell = max(1.0, floor(float(min(sz.x, sz.y))/540.0 + 0.5));
+    vec2 gp = floor(gl_FragCoord.xy/cell) + uSeed*37.0;
+    float n = h21(gp) + h21(gp + 11.7) - 1.0;
+    res += n*uGra*0.06*(1.0 - 0.6*abs(2.0*Lc - 1.0));
   }
   float dith = (h21(gl_FragCoord.xy) + h21(gl_FragCoord.yx + 17.0) - 1.0)/255.0;
-  oCol = vec4(clamp(res + dith*uBan, 0.0, 1.0), e4.a);
+  oCol = vec4(clamp(res + dith*max(uBan, 0.25), 0.0, 1.0), e4.a);
 }`;
 
 export const FRAG_LAYER = `#version 300 es
@@ -358,7 +460,7 @@ void main(){
   vec2 hs = (hi-lo)*0.5;
   vec2 q = abs(pp-(lo+hi)*0.5) - hs + uCorner;
   float sd = length(max(q,0.0)) + min(max(q.x,q.y),0.0) - uCorner;
-  float mask = clamp(-sd/max(uFeather,1.0), 0.0, 1.0);
+  float mask = clamp((0.5 - sd)/max(uFeather,1.0), 0.0, 1.0);
   if (uWipe >= 0.0){
     float m = dot(vUV-0.5, uWipeDir) + 0.5;
     float e = uWipe*1.06 - 0.03;

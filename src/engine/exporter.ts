@@ -1,3 +1,4 @@
+import { createGLCanvas, type GLCanvas } from '../render/glcanvas';
 import {
   Input, ALL_FORMATS, BlobSource, CanvasSink, AudioSampleSink, Output, Mp4OutputFormat, WebMOutputFormat,
   CanvasSource, AudioSampleSource, AudioSample, getFirstEncodableVideoCodec, getFirstEncodableAudioCodec,
@@ -20,9 +21,9 @@ export interface ExportOpts {
 }
 
 /** A reusable offscreen renderer, so many short renders don't each pay for GL start-up. */
-export interface Rig { canvas: OffscreenCanvas; comp: Compositor }
+export interface Rig { canvas: GLCanvas; comp: Compositor }
 export function createRig(): Rig {
-  const canvas = new OffscreenCanvas(16, 16);
+  const canvas = createGLCanvas(16, 16);
   return { canvas, comp: new Compositor(canvas, { float: true, preserve: true }) };
 }
 /** Render only part of the timeline (used for the preview cache). */
@@ -215,7 +216,7 @@ export async function exportProject(
   const acodec = aClips.length ? await getFirstEncodableAudioCodec(fmt.getSupportedAudioCodecs(), { numberOfChannels: 2, sampleRate: SR }) : null;
 
   const rig = range?.rig;
-  const canvas = rig ? rig.canvas : new OffscreenCanvas(W, H);
+  const canvas = rig ? rig.canvas : createGLCanvas(W, H);
   if (rig) { canvas.width = W; canvas.height = H; }
   const comp = rig ? rig.comp : new Compositor(canvas, { float: true, preserve: true });
   comp.setSize(W, H);

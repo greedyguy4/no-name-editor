@@ -3,7 +3,7 @@ import { store } from '../core/store';
 import type { Clip, Blend, TextSpec, ShapeSpec, Ease } from '../core/types';
 import { BLENDS } from '../core/types';
 import {
-  type PDef, TRANSFORM, CROP, SPEED, VOLUME, COLOR_BASIC, COLOR_FINISH, WHEELS, LOOK_MIX, LUT_MIX, LOOKS, FX_DEFS, FX_BY_ID, ENHANCE_PRESETS,
+  type PDef, TRANSFORM, CROP, SPEED, VOLUME, COLOR_BASIC, COLOR_FINISH, WHEELS, LOOK_MIX, LUT_MIX, LOOKS, FX_DEFS, FX_BY_ID, ENHANCE, ENHANCE_PRESETS,
   ANIMS, TRANSITIONS, GEN_BY_ID, FONTS, fontLabel, TEXT_STYLES, pdefOf,
 } from '../core/catalog';
 import { valueAt, hasKeys, clipEnd } from '../core/clipmath';
@@ -12,6 +12,7 @@ import { clipBox } from '../render/layers';
 import { mediaRT, importFiles } from '../media/media';
 import { openCanvas } from './dialogs';
 import { lookThumb } from './thumbs';
+import { autoEnhance, applyPreset, removeEnhance, compareEnhance, isAnalysing, onEnhanceBusy } from './enhance';
 
 const closed = new Set<string>();
 const simpleOnlyColor = ['c.exp', 'c.con', 'c.sat', 'c.tmp'];
@@ -39,6 +40,7 @@ export class Inspector {
       else if (c === 'project') { if (this.signature() !== this.sig) this.rebuild(); else this.refresh(); }
       else if (c === 'time') this.refresh();
     });
+    onEnhanceBusy(() => this.rebuild());
     this.rebuild();
   }
 
@@ -47,7 +49,7 @@ export class Inspector {
   private signature(): string {
     const c = store.primary; if (!c) return 'none:' + store.sel.length;
     return [store.sel.join(), c.kind, store.settings.mode, c.blend, c.look ?? '', c.lut ?? '', c.animIn?.type, c.animOut?.type, c.trans?.type,
-      c.fx.map(f => f.id + (f.on ? '1' : '0')).join(), c.text?.mode, c.shape?.type, c.gen?.id, c.mute ? 1 : 0, c.text?.color2 ? 1 : 0, c.shape?.fill2 ? 1 : 0, !!c.text?.bg].join('|');
+      c.fx.map(f => f.id + (f.on ? '1' : '0')).join(), isAnalysing(c.id) ? 'busy' : '', c.text?.mode, c.shape?.type, c.gen?.id, c.mute ? 1 : 0, c.text?.color2 ? 1 : 0, c.shape?.fill2 ? 1 : 0, !!c.text?.bg].join('|');
   }
 
   private rebuild() {
@@ -67,6 +69,7 @@ export class Inspector {
       if (c.kind === 'shape') frag.push(this.sec('shape', 'Shape', this.shapeSection(c)));
       if (c.kind === 'gen') frag.push(this.sec('gen', 'Overlay', this.genSection(c)));
       if (vis) frag.push(this.sec('frame', 'Frame', this.frameSection(c)));
+      if (vis) frag.push(this.sec('quality', 'Quality enhancer', this.qualitySection(c, pro)));
       if (layer && c.kind !== 'adjust') frag.push(this.sec('xf', 'Position & size', this.transformSection(c, pro)));
       if (c.kind === 'video' || c.kind === 'audio') frag.push(this.sec('speed', 'Speed', this.speedSection(c)));
       if (layer) frag.push(this.sec('blend', c.kind === 'adjust' ? 'Opacity' : 'Overlay & blend', this.blendSection(c)));
@@ -342,34 +345,48 @@ export class Inspector {
     return h('div', { class: 'wheel-box' }, h('div', { class: 'dim sm' }, name), cv, this.slider(id, mDef, { label: 'Master' }));
   }
 
+  // ------------------------------------------------------------ quality enhancer
+  private qualitySection(c: Clip, pro: boolean): Node[] {
+    const id = c.id; const out: Node[] = [];
+    const f = c.fx.find(x => x.id === 'enhance');
+    const work = isAnalysing(id);
+    out.push(h('div', { class: 'btn-row' },
+      btn(work ? 'Analysing…' : f ? 'Auto Enhance again' : 'Auto Enhance', { icon: 'wand', class: 'primary', disabled: work, title: 'Measure this clip and choose the settings for it', onclick: () => void autoEnhance([id]) }),
+      f ? h('button', { class: 'btn ghost mini', type: 'button', title: f.on ? 'Show the original to compare' : 'Show the enhanced picture', onclick: () => compareEnhance([id]) }, icon(f.on ? 'eye' : 'eyeOff', 14)) : null,
+      f ? btn(null, { icon: 'close', class: 'mini ghost', title: 'Remove the enhancer from this clip', onclick: () => removeEnhance([id]) }) : null));
+    out.push(h('div', { class: 'quick-row' }, ...ENHANCE_PRESETS.map(pr => h('button', { class: 'quick', type: 'button', title: pr.blurb, onclick: () => applyPreset(pr.id, [id]) }, pr.name))));
+    if (!f) {
+      out.push(h('div', { class: 'hint' }, 'One click fixes noise, softness, compression blocks, size, light and colour. Pick a preset for a quick start, or Auto Enhance to have the clip measured first.'));
+      return out;
+    }
+    let group = '';
+    for (const d of ENHANCE) {
+      if ((!pro && !d.simple) || (c.kind === 'image' && d.k === 'tmp')) continue;
+      if (d.group && d.group !== group) { group = d.group; out.push(h('div', { class: 'sub-head' }, group)); }
+      out.push(this.slider(id, { ...d, k: `fx.enhance.${d.k}` }, { label: d.label }));
+    }
+    if (!pro) out.push(h('div', { class: 'hint pro-hint' }, 'Pro mode adds temporal noise, compression blocks, banding, deblur, highlight recovery and film grain.'));
+    out.push(h('div', { class: 'hint' }, c.kind === 'video'
+      ? 'Works on the original footage before it is scaled. Upscaling stops at the size the clip is shown at. Temporal noise compares neighbouring frames, so it acts during playback and export.'
+      : 'Works on the original picture before it is scaled. Upscaling stops at the size the picture is shown at.'));
+    return out;
+  }
+
   // ------------------------------------------------------------ effects
   private fxSection(c: Clip): Node[] {
     const id = c.id; const out: Node[] = [];
     for (const f of c.fx) {
-      const def = FX_BY_ID[f.id]; if (!def) continue;
+      const def = FX_BY_ID[f.id]; if (!def || f.id === 'enhance') continue;           // the enhancer has its own section
       const on = h('button', { class: 'btn ghost mini', type: 'button', title: 'Enable / disable', onclick: () => store.edit(id, cc => { const x = cc.fx.find(q => q.id === f.id); if (x) x.on = !x.on; }) }, icon(f.on ? 'eye' : 'eyeOff', 14));
       const rm = btn(null, { icon: 'close', class: 'mini ghost', title: 'Remove', onclick: () => store.removeFx(id, f.id) });
       const body: Node[] = def.params.map(p => this.slider(id, { ...p, k: `fx.${f.id}.${p.k}` }, { label: p.label }));
-      if (f.id === 'enhance') {
-        const isVideo = c.kind === 'video';
-        body.unshift(h('div', { class: 'quick-row' }, ...ENHANCE_PRESETS.map(pr => h('button', {
-          class: 'quick', type: 'button', title: `Set every enhance slider for "${pr.name}"`,
-          onclick: () => store.edit(id, cc => {
-            const x = cc.fx.find(q => q.id === 'enhance'); if (!x) return;
-            for (const k of Object.keys(pr.p)) { if (!isVideo && k === 'tmp') continue; x.p[k] = pr.p[k]; delete cc.kf[`fx.enhance.${k}`]; }
-          }),
-        }, pr.name))));
-        body.push(h('div', { class: 'hint' }, isVideo
-          ? 'Works on the original footage before it is scaled. Upscaling stops at the size the clip is shown at. Temporal denoise compares neighbouring frames, so it only acts during playback and export.'
-          : 'Works on the original picture before it is scaled. Upscaling stops at the size the image is shown at.'));
-      }
       if (f.id === 'chroma') body.push(this.color('Key colour', () => { const x = store.clip(id)?.fx.find(q => q.id === 'chroma'); return x ? rgbHex(x.p.kr, x.p.kg, x.p.kb) : '#00ff00'; },
         hex => store.edit(id, cc => { const x = cc.fx.find(q => q.id === 'chroma'); if (x) { const [r, g, b] = hexRgb(hex); x.p.kr = r; x.p.kg = g; x.p.kb = b; } })));
       out.push(h('div', { class: 'fx-card' + (f.on ? '' : ' off') }, h('div', { class: 'fx-head' }, h('b', null, def.name), h('span', { class: 'grow' }), on, rm), ...body));
     }
     const sel = h('select', { class: 'pick', onchange: () => { if (sel.value) { store.addFx(id, sel.value); sel.value = ''; } } },
       h('option', { value: '' }, 'Add effect'),
-      ...[...new Set(FX_DEFS.map(d => d.cat))].map(cat => h('optgroup', { label: cat }, ...FX_DEFS.filter(d => d.cat === cat).map(d => h('option', { value: d.id }, d.name)))));
+      ...[...new Set(FX_DEFS.filter(d => d.id !== 'enhance').map(d => d.cat))].map(cat => h('optgroup', { label: cat }, ...FX_DEFS.filter(d => d.cat === cat && d.id !== 'enhance').map(d => h('option', { value: d.id }, d.name)))));
     out.push(sel);
     return out;
   }

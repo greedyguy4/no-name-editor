@@ -404,6 +404,32 @@ export class Store {
       for (const k of Object.keys(c.kf)) if (k.startsWith(`fx.${fxId}.`)) delete c.kf[k];
     });
   }
+  /** Switch the quality enhancer on for these clips with the given settings (null removes it). `grade` also sets values on
+   *  the clips' own colour controls. Videos and pictures only. */
+  setEnhance(ids: string[], values: Record<string, number> | null, grade?: Record<string, number>) {
+    this.commit(p => {
+      for (const id of ids) {
+        const c = p.clips[id];
+        if (!c || (c.kind !== 'video' && c.kind !== 'image')) continue;
+        if (!values) {
+          c.fx = c.fx.filter(f => f.id !== 'enhance');
+          for (const k of Object.keys(c.kf)) if (k.startsWith('fx.enhance.')) delete c.kf[k];
+          continue;
+        }
+        let f = c.fx.find(x => x.id === 'enhance');
+        if (!f) { f = { id: 'enhance', on: true, p: fxDefaults('enhance') }; c.fx.push(f); }
+        f.on = true;
+        for (const k of Object.keys(values)) { f.p[k] = values[k]; delete c.kf[`fx.enhance.${k}`]; }
+        if (grade) for (const k of Object.keys(grade)) { delete c.kf[k]; setBase(c, k, grade[k]); }
+      }
+    });
+  }
+  /** Flip the enhancer on or off for comparing with the original. */
+  toggleEnhance(ids: string[]) {
+    this.commit(p => {
+      for (const id of ids) { const f = p.clips[id]?.fx.find(x => x.id === 'enhance'); if (f) f.on = !f.on; }
+    });
+  }
   setBlend(id: string, b: Blend) { this.edit(id, c => { c.blend = b; }); }
 
   // -------------------------------------------------------------- timeline ops

@@ -5,6 +5,8 @@ export interface PDef {
   k: string; label: string; min: number; max: number; step: number; def: number;
   disp?: number;     // display multiplier (e.g. 100 for %)
   unit?: string;
+  group?: string;    // sub-heading the slider is listed under
+  simple?: boolean;  // also shown in Simple mode
 }
 
 const pct = (k: string, label: string, min: number, max: number, def: number, step = 0.01): PDef =>
@@ -77,23 +79,40 @@ export const LOOKS: Look[] = [
 export const LOOK_BY_ID: Record<string, Look> = Object.fromEntries(LOOKS.map(l => [l.id, l]));
 
 // ------------------------------------------------------------------- enhance
-// Works on the clip's own pixels before grading and effects: denoise (spatial + temporal), edge-directed
-// upscale, sharpen and deband. The upscale never goes past the size the clip is shown at in the output.
+// Works on the clip's own pixels before grading and effects. Clean-up: patch-based denoise, motion-compensated temporal
+// denoise, compression-artifact and banding removal. Resolution: edge-directed upscale (never past the size the clip is shown
+// at). Detail: sharpen, deblur, clarity. Light & colour: shadow and highlight recovery, vibrance. Finish: film grain.
 export const ENHANCE: PDef[] = [
-  num('scale', 'Upscale', 1, 4, 1, 0.25, '×'),
-  pct('den', 'Denoise', 0, 1, 0.3),
-  pct('tmp', 'Temporal', 0, 1, 0.4),
-  pct('deb', 'Artifacts', 0, 1, 0),
-  pct('det', 'Sharpen', 0, 1, 0.35),
-  pct('ban', 'Deband', 0, 1, 0),
+  { ...num('scale', 'Upscale', 1, 4, 1, 0.25, '×'), group: 'Resolution', simple: true },
+  { ...pct('den', 'Noise', 0, 1, 0.3), group: 'Clean up', simple: true },
+  { ...pct('tmp', 'Temporal noise', 0, 1, 0.4), group: 'Clean up' },
+  { ...pct('deb', 'Compression blocks', 0, 1, 0), group: 'Clean up' },
+  { ...pct('ban', 'Banding', 0, 1, 0), group: 'Clean up' },
+  { ...pct('det', 'Sharpen', 0, 1, 0.35), group: 'Detail', simple: true },
+  { ...pct('dbl', 'Deblur', 0, 1, 0), group: 'Detail' },
+  { ...pct('clr', 'Clarity', 0, 1, 0), group: 'Detail', simple: true },
+  { ...pct('shd', 'Lift shadows', 0, 1, 0), group: 'Light & colour', simple: true },
+  { ...pct('hil', 'Recover highlights', 0, 1, 0), group: 'Light & colour' },
+  { ...pct('vib', 'Vibrance', 0, 1, 0), group: 'Light & colour', simple: true },
+  { ...pct('gra', 'Film grain', 0, 1, 0), group: 'Finish' },
 ];
-export interface EnhancePreset { id: string; name: string; p: Record<string, number> }
+export const ENHANCE_KEYS = ENHANCE.map(d => d.k);
+export interface EnhancePreset { id: string; name: string; blurb: string; p: Record<string, number> }
 export const ENHANCE_PRESETS: EnhancePreset[] = [
-  { id: 'clean', name: 'Clean up', p: { scale: 1, den: 0.35, tmp: 0.45, deb: 0.25, det: 0.3, ban: 0.15 } },
-  { id: 'up2', name: 'Upscale 2×', p: { scale: 2, den: 0.25, tmp: 0.3, deb: 0.2, det: 0.5, ban: 0.1 } },
-  { id: 'restore', name: 'Restore old footage', p: { scale: 2, den: 0.6, tmp: 0.55, deb: 0.6, det: 0.5, ban: 0.4 } },
-  { id: 'sharp', name: 'Sharpen only', p: { scale: 1, den: 0, tmp: 0, deb: 0, det: 0.6, ban: 0 } },
+  { id: 'clean', name: 'Clean up', blurb: 'Light noise and blocking removal, a little sharpening', p: { den: 0.35, tmp: 0.45, deb: 0.25, ban: 0.15, det: 0.3, clr: 0.1 } },
+  { id: 'phone', name: 'Phone video', blurb: 'Cleaner, punchier phone footage with balanced light', p: { den: 0.3, tmp: 0.4, deb: 0.2, det: 0.4, clr: 0.25, shd: 0.25, hil: 0.15, vib: 0.25 } },
+  { id: 'up2', name: 'Upscale 2×', blurb: 'Double the resolution with clean edges', p: { scale: 2, den: 0.25, tmp: 0.3, deb: 0.2, ban: 0.1, det: 0.5, dbl: 0.2, clr: 0.1 } },
+  { id: 'restore', name: 'Restore old footage', blurb: 'Noisy, blocky, soft video: clean, sharpen and upscale', p: { scale: 2, den: 0.6, tmp: 0.55, deb: 0.6, ban: 0.4, det: 0.45, dbl: 0.35, clr: 0.2, shd: 0.3, hil: 0.2, vib: 0.3, gra: 0.2 } },
+  { id: 'lowlight', name: 'Low light', blurb: 'Strong noise reduction and lifted shadows', p: { den: 0.7, tmp: 0.6, deb: 0.2, det: 0.3, clr: 0.15, shd: 0.6, hil: 0.1, vib: 0.3, gra: 0.15 } },
+  { id: 'polish', name: 'Cinematic polish', blurb: 'Depth, colour and a touch of grain on good footage', p: { den: 0.15, tmp: 0.2, det: 0.3, clr: 0.3, shd: 0.2, hil: 0.25, vib: 0.25, gra: 0.12 } },
+  { id: 'sharp', name: 'Sharpen only', blurb: 'Crisper detail, nothing else changes', p: { det: 0.6, dbl: 0.2 } },
 ];
+/** Every enhance setting for a preset: anything the preset doesn't name goes to "off" (upscale to 1×). */
+export function enhanceValues(p: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const d of ENHANCE) out[d.k] = Math.min(d.max, Math.max(d.min, p[d.k] ?? (d.k === 'scale' ? 1 : 0)));
+  return out;
+}
 
 // ------------------------------------------------------------------- effects
 export interface FxDef { id: string; name: string; cat: string; params: PDef[] }

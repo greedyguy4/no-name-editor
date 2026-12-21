@@ -5,7 +5,7 @@ import type { Clip } from '../core/types';
 import { valueAt, srcTimeAt, clipEnd, hexToRgb, hasKeys } from '../core/clipmath';
 import { clamp } from '../core/ease';
 import { mediaRT, onProxyReady } from '../media/media';
-import { LEVELS, startLevel, type PerfSnapshot } from './perf';
+import { LEVELS, startLevel, setPreviewIssue, previewIssueText, type PerfSnapshot } from './perf';
 import { previewCache } from './cache';
 import { CachePlayer, type PlayerCallbacks } from './cacheplayer';
 
@@ -77,8 +77,10 @@ export class Engine implements Provider {
       wait: w => { this.waiting = w; this.onPerf(); if (w) this.requestRender(); },
       fail: why => {
         console.warn('rendered preview unavailable:', why);
+        setPreviewIssue(why);
         this.pause(); this.forceLive = true;
-        this.onError('The rendered preview could not play here, so it is playing live instead.');
+        const detail = previewIssueText(why);
+        this.onError(`The rendered preview could not play here${detail ? ` (${detail})` : ''}, so it is playing live instead.`);
         void this.play();
       },
     };

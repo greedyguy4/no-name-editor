@@ -1,6 +1,7 @@
 import { h, icon, btn, toast, fmtTime } from './dom';
 import { store } from '../core/store';
-import { GENS, FX_DEFS, LOOKS, ANIMS, TRANSITIONS, TEXT_STYLES } from '../core/catalog';
+import { GENS, FX_DEFS, LOOKS, ANIMS, TRANSITIONS, TEXT_STYLES, ENHANCE_PRESETS } from '../core/catalog';
+import { visualIds, autoEnhance, applyPreset, removeEnhance, compareEnhance, isAnalysing, onEnhanceBusy } from './enhance';
 import { TEMPLATES, runTemplate } from '../core/templates';
 import { mediaRT, importFiles, thumbAt, isOffline } from '../media/media';
 import { SOUNDS, ensureSound } from '../media/synth';
@@ -21,7 +22,7 @@ function draggable(el: HTMLElement, p: Payload) {
 const TABS: { id: string; label: string; icon: string }[] = [
   { id: 'media', label: 'Media', icon: 'media' }, { id: 'templates', label: 'Templates', icon: 'wand' },
   { id: 'text', label: 'Text', icon: 'text' }, { id: 'overlays', label: 'Overlays', icon: 'layers' },
-  { id: 'effects', label: 'Effects', icon: 'fx' }, { id: 'looks', label: 'Looks', icon: 'palette' },
+  { id: 'quality', label: 'Quality', icon: 'wand' }, { id: 'effects', label: 'Effects', icon: 'fx' }, { id: 'looks', label: 'Looks', icon: 'palette' },
   { id: 'motion', label: 'Motion', icon: 'motion' }, { id: 'sounds', label: 'Sounds', icon: 'music' },
 ];
 
@@ -42,7 +43,12 @@ export class Library {
     this.body = h('div', { class: 'lib-body' });
     this.el = h('aside', { class: 'library panel' }, tabs, this.body, this.fileInput);
     this.setTab('media');
-    store.on(c => { if ((c === 'media' || c === 'project') && this.tab === 'media') this.renderMedia(); else if (c === 'media' && this.tab === 'looks') this.renderLooks(); });
+    store.on(c => {
+      if ((c === 'media' || c === 'project') && this.tab === 'media') this.renderMedia();
+      else if (c === 'media' && this.tab === 'looks') this.renderLooks();
+      else if ((c === 'selection' || c === 'project') && this.tab === 'quality') this.renderQuality();
+    });
+    onEnhanceBusy(() => { if (this.tab === 'quality') this.renderQuality(); });
     this.el.addEventListener('dragover', e => { if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); this.el.classList.add('drop'); } });
     this.el.addEventListener('dragleave', () => this.el.classList.remove('drop'));
     this.el.addEventListener('drop', e => { this.el.classList.remove('drop'); if (e.dataTransfer?.files.length) { e.preventDefault(); void this.addFiles([...e.dataTransfer.files]); } });
@@ -52,7 +58,7 @@ export class Library {
     this.tab = id;
     for (const [k, b] of this.tabBtns) b.classList.toggle('on', k === id);
     this.body.replaceChildren();
-    ({ media: () => this.renderMedia(), templates: () => this.renderTemplates(), text: () => this.renderText(), overlays: () => this.renderOverlays(),
+    ({ media: () => this.renderMedia(), templates: () => this.renderTemplates(), text: () => this.renderText(), overlays: () => this.renderOverlays(), quality: () => this.renderQuality(),
       effects: () => this.renderEffects(), looks: () => this.renderLooks(), motion: () => this.renderMotion(), sounds: () => this.renderSounds() } as Record<string, () => void>)[id]();
     this.body.scrollTop = 0;
   }
@@ -164,14 +170,37 @@ export class Library {
     this.body.replaceChildren(...frag);
   }
 
+  // ---------------------------------------------------------------- Quality
+  private renderQuality() {
+    const ids = visualIds();
+    const clips = ids.map(i => store.clip(i)!);
+    const on = clips.filter(c => c.fx.some(f => f.id === 'enhance'));
+    const working = ids.some(isAnalysing);
+    const frag: Node[] = [this.head('Quality enhancer')];
+    frag.push(h('div', { class: 'hint' }, 'Make footage look professional: remove noise and compression blocks, sharpen, upscale, and balance light and colour. Works on the selected video or picture.'));
+    if (!ids.length) frag.push(h('div', { class: 'hint warn' }, 'Select a video or picture on the timeline to enhance it.'));
+    frag.push(h('div', { class: 'btn-row' },
+      btn(working ? 'Analysing…' : 'Auto Enhance', { icon: 'wand', class: 'primary', disabled: !ids.length || working, title: 'Measure the footage and choose the settings for it', onclick: () => void autoEnhance(ids) }),
+      on.length ? btn(on.every(c => c.fx.find(f => f.id === 'enhance')!.on) ? 'Show original' : 'Show enhanced', { title: 'Switch the enhancer off and on to compare', onclick: () => compareEnhance(ids) }) : null,
+      on.length ? btn('Remove', { class: 'ghost', title: 'Take the enhancer off the selected clips', onclick: () => removeEnhance(ids) }) : null));
+    frag.push(h('div', { class: 'hint' }, 'Auto Enhance checks noise, softness, compression, size, exposure and colour, then fills in the settings below. Every setting stays adjustable in the clip\'s Quality enhancer section.'));
+    frag.push(h('div', { class: 'group' }, 'Presets'));
+    frag.push(h('div', { class: 'list tight' }, ...ENHANCE_PRESETS.map(pr =>
+      h('button', { class: 'row', type: 'button', disabled: !ids.length, title: pr.blurb, onclick: () => applyPreset(pr.id, ids) }, h('span', { class: 'rname' }, pr.name), h('span', { class: 'rdesc' }, pr.blurb)))));
+    frag.push(h('div', { class: 'group' }, 'What it can and can\'t do'));
+    frag.push(h('div', { class: 'hint' }, 'It cleans, sharpens and enlarges real detail using advanced image processing on your graphics card. It does not invent detail the way AI upscalers do, so very low-resolution or badly damaged footage improves a lot but will not become native 4K. Upscaling never goes past the size the clip is shown at in your project.'));
+    this.body.replaceChildren(...frag);
+  }
+
   // ---------------------------------------------------------------- Effects
   private renderEffects() {
-    const cats = [...new Set(FX_DEFS.map(f => f.cat))];
+    const cats = [...new Set(FX_DEFS.filter(f => f.id !== 'enhance').map(f => f.cat))];
     const frag: Node[] = [this.head('Effects', btn('Adjustment layer', { icon: 'layers', title: 'Grade or apply effects to everything underneath', onclick: () => store.addAdjust() }))];
     frag.push(h('div', { class: 'hint' }, 'Applies to the selected clips. An adjustment layer affects every clip beneath it.'));
+    frag.push(h('button', { class: 'row', type: 'button', onclick: () => this.setTab('quality') }, h('span', { class: 'rname' }, 'Quality enhancer'), h('span', { class: 'rdesc' }, 'Denoise, sharpen, upscale and auto-correct footage. Opens the Quality tab.')));
     for (const cat of cats) {
       frag.push(h('div', { class: 'group' }, cat));
-      frag.push(h('div', { class: 'list tight' }, ...FX_DEFS.filter(f => f.cat === cat).map(f => {
+      frag.push(h('div', { class: 'list tight' }, ...FX_DEFS.filter(f => f.cat === cat && f.id !== 'enhance').map(f => {
         const row = h('button', { class: 'row', type: 'button', title: f.name, onclick: () => this.applyFx(f.id) }, h('span', { class: 'rname' }, f.name));
         draggable(row, { t: 'fx', id: f.id }); return row;
       })));

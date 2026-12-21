@@ -13,17 +13,26 @@ falls back to a download.
 
 ## Quality enhancer
 
-Select a video or photo clip, open Effects and add **Enhance** (under Quality). It runs on the GPU, before the
-picture is scaled to the canvas:
+Open the **Quality** tab in the library (or the **Quality enhancer** section of the clip panel), select a video or photo
+on the timeline and press **Auto Enhance**. It samples the clip, measures noise, softness, compression blocking, size,
+exposure and colour, then sets everything for that footage. If the clip has no colour grade yet it also nudges exposure,
+contrast, saturation and white balance. Every value stays adjustable afterwards, and "Show original" flips the effect off and on for comparing.
 
-- **Denoise**: edge-preserving noise removal in luma and colour, sized to the noise.
-- **Temporal**: blends in earlier frames only where nothing moves, so grain drops without ghosting (playback and export).
-- **Artifacts**: softens blocking and ringing left by heavy compression.
-- **Upscale**: edge-directed scaling up to 4x. It never goes beyond the size the clip is shown at, so preview stays fast and export uses the full output size.
-- **Sharpen** and **Deband**: contrast-adaptive sharpening with a halo limit, and smoothing of banding in gradients.
+Presets: Clean up, Phone video, Upscale 2x, Restore old footage, Low light, Cinematic polish, Sharpen only.
 
-Presets (Clean up, Upscale 2x, Restore old footage, Sharpen only) set every slider at once.
-Everything runs locally and needs WebGL 2, the same as the rest of the editor.
+What it does, on the GPU, before the picture is scaled to the canvas:
+
+- **Noise**: patch-based (non-local means) denoise in luma and colour, so flat areas and noise smooth out while edges and texture keep their shape.
+- **Temporal noise**: searches the previous cleaned frame for where each pixel moved, so slow pans and moving subjects still get averaged over time without ghosting (playback and export).
+- **Compression blocks** and **Banding**: hides the 8x8 block grid of compressed video and smooths gradients.
+- **Upscale**: edge-directed scaling up to 4x. It never goes past the size the clip is shown at, so the preview stays fast and export uses the full output size.
+- **Sharpen**, **Deblur** and **Clarity**: contrast-adaptive sharpening with a halo limit, a stronger deblur for soft footage, and local contrast.
+- **Lift shadows**, **Recover highlights** and **Vibrance**: light recovery against a smooth base layer, and saturation that protects skin tones.
+- **Film grain**: fine grain to stop heavily cleaned footage from looking plastic.
+
+On test pictures with known noise this raised accuracy by roughly 10 dB (a clean picture is the reference). It is classical image processing,
+not a neural network: it cleans, sharpens and enlarges real detail but does not invent new detail, so very small or badly damaged footage
+improves a lot without becoming native 4K. Everything runs locally and needs WebGL 2, the same as the rest of the editor.
 
 ## Build the Windows app
 
@@ -47,10 +56,37 @@ The build takes a few minutes the first time. Results:
 - `src-tauri/target/release/bundle/msi/No name editor_0.1.0_x64_en-US.msi` (installer)
 - `src-tauri/target/release/no-name-editor.exe` (the bare app, no installer)
 
+## Install on Linux
+
+The Linux packages are built on Ubuntu 22.04, so they run on that release and anything newer. The editor needs WebKitGTK 2.44 or
+newer (`libwebkit2gtk-4.1`) for WebGL 2 and WebCodecs. These releases ship it through their normal updates:
+
+| Distribution | Releases |
+| --- | --- |
+| Ubuntu and its flavours | 22.04, 24.04 and newer |
+| Linux Mint | 21.x, 22.x and newer (LMDE 6 and newer too) |
+| Debian | 12 (bookworm), 13 (trixie) and newer |
+| Other Ubuntu or Debian based (Pop!_OS, elementary OS, Zorin, MX Linux, Kali) | releases based on the ones above |
+
+Install the `.deb`, letting apt fetch the dependencies (WebKitGTK and the GStreamer plugins the video codecs need):
+
+    sudo apt update
+    sudo apt install ./No-name-editor_0.1.0_amd64.deb
+
+If apt reports that `libwebkit2gtk-4.1-0` is too old, run `sudo apt full-upgrade` first (Ubuntu 22.04 and Debian 12 get the newer WebKitGTK as a security update).
+
+The `.AppImage` needs no install: `chmod +x` it and run it (on Ubuntu 22.04 and newer install `libfuse2`, or `libfuse2t64` on 24.04, or run it with
+`--appimage-extract-and-run`). It bundles the GStreamer media framework. The `.rpm` is for Fedora and openSUSE.
+
+If a video will not import or export as H.264, the GStreamer plugins are missing: install `gstreamer1.0-plugins-good`,
+`gstreamer1.0-plugins-bad` and `gstreamer1.0-libav`, restart, and check File > About and diagnostics, which lists what the system can
+decode and encode and the last reason the rendered preview fell back to live playback, if it ever did. With the proprietary NVIDIA driver
+the app starts WebKitGTK in its compatibility renderer automatically; set `WEBKIT_DISABLE_DMABUF_RENDERER=0` to override.
+
 ## Build the Linux app
 
-Tested with Debian and Ubuntu packages. Install these once (Ubuntu 22.04 or newer, or a distribution that ships
-WebKitGTK 2.44+ as `webkit2gtk-4.1`; older versions lack WebCodecs, which the editor needs):
+Build on Ubuntu 22.04 (or a container of it) so the result runs on the widest range of systems: a program only runs on systems whose C
+library is the same age as the build machine's or newer. Install these once:
 
     sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev \
       patchelf xdg-utils file build-essential curl \
@@ -66,14 +102,8 @@ You also need Node.js 20 or newer and Rust (https://rustup.rs). Then:
 Results are under `src-tauri/target/release/bundle/`:
 
 - `appimage/*.AppImage` runs on most distributions and bundles the GStreamer media framework
-- `deb/*.deb` for Debian and Ubuntu (depends on the GStreamer plugins, so apt installs them)
+- `deb/*.deb` for Debian, Ubuntu and Mint (depends on the GStreamer plugins, so apt installs them)
 - `rpm/*.rpm` for Fedora and openSUSE
-
-If a video will not import or export as H.264 on Linux, the GStreamer plugins are missing. Install
-`gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad` and `gstreamer1.0-libav` (or your distribution's equivalents)
-and restart. File > About and diagnostics shows what the system can decode and encode. With the proprietary NVIDIA
-driver the app starts WebKitGTK in its compatibility renderer automatically; set `WEBKIT_DISABLE_DMABUF_RENDERER=0`
-to override.
 
 ### Build the APK without installing anything (easiest)
 
