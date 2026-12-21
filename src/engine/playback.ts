@@ -313,7 +313,9 @@ export class Engine implements Provider {
   /** Render the current time while paused – waits for any seeking video elements first. */
   async renderPaused() {
     const token = ++this.seekToken;
-    const t = store.time;
+    // At the very end of the project nothing is "on" any more, so show the last frame instead of an empty picture.
+    const dur = store.duration, fr = 1 / Math.max(1, store.project.fps);
+    const t = dur > 0 && store.time >= dur - 1e-3 ? Math.max(0, dur - fr * 0.5) : store.time;
     const seeking = this.sync(t, false);
     this.draw(t);
     if (!seeking.length) return;

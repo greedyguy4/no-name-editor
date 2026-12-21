@@ -18,6 +18,10 @@ export interface PlayerCallbacks {
 
 export class CachePlayer {
   private els: HTMLVideoElement[];
+  /** The picture is also copied onto this canvas every frame. Some Linux graphics set-ups leave a <video> layer blank
+   *  even though it plays; a canvas drawn from the same video is always composited like any other canvas.
+   *  If the copy fails the canvas stays transparent and the video underneath shows through. */
+  private out: HTMLCanvasElement; private octx: CanvasRenderingContext2D | null;
   private token = 0;
   private seekTo: number | null = null;
   private pre: { el: HTMLVideoElement; seg: Seg } | null = null;
@@ -32,9 +36,22 @@ export class CachePlayer {
       parent.appendChild(v);
       return v;
     });
+    this.out = document.createElement('canvas');
+    this.out.setAttribute('aria-hidden', 'true');
+    this.out.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;visibility:hidden';
+    this.octx = this.out.getContext('2d', { alpha: true });
+    parent.appendChild(this.out);
   }
 
-  private hide(v: HTMLVideoElement) { v.style.visibility = 'hidden'; }
+  /** Copy the playing video's current frame onto the overlay canvas. */
+  private paint(v: HTMLVideoElement | null) {
+    if (!v || !this.octx || v.readyState < 2 || v.videoWidth < 2) return;
+    const w = v.videoWidth, h = v.videoHeight;
+    if (this.out.width !== w || this.out.height !== h) { this.out.width = w; this.out.height = h; }
+    try { this.octx.drawImage(v, 0, 0, w, h); this.out.style.visibility = 'visible'; } catch { this.out.style.visibility = 'hidden'; }
+  }
+
+  private hide(v: HTMLVideoElement) { v.style.visibility = 'hidden'; if (this.els.every(e => e.style.visibility === 'hidden')) this.out.style.visibility = 'hidden'; }
   private show(v: HTMLVideoElement) { v.style.visibility = 'visible'; }
   private other(v: HTMLVideoElement | null) { return this.els[0] === v ? this.els[1] : this.els[0]; }
 
@@ -72,6 +89,7 @@ export class CachePlayer {
   stop() {
     this.token++; this.active = false; this.pre = null;
     for (const el of this.els) { el.pause(); this.hide(el); }
+    this.out.style.visibility = 'hidden';
   }
 
   private async run(token: number, t0: number, cb: PlayerCallbacks) {
@@ -103,11 +121,11 @@ export class CachePlayer {
           el.muted = false; el.volume = 1;
           try { await el.play(); } catch (e) { cb.fail('play blocked: ' + (e as Error).message); return; }
           this.show(el); if (v && v !== el) { v.pause(); this.hide(v); }
-          v = el; seg = s; setWait(false);
+          v = el; seg = s; setWait(false); this.paint(el);
         }
         // ---- one video frame of playback
         await frame(); if (!live()) return;
-        const el: HTMLVideoElement = v!; const lt = el.currentTime;
+        const el: HTMLVideoElement = v!; const lt = el.currentTime; this.paint(el);
         t = seg.t0 + lt; cb.time(t);
         if (el.ended || lt >= seg.dur - 0.012) { t = seg.t0 + seg.dur; continue; }
         if (el.paused && !el.seeking) void el.play().catch(() => { /* retried next frame */ });

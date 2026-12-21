@@ -7,6 +7,7 @@ export interface PDef {
   unit?: string;
   group?: string;    // sub-heading the slider is listed under
   simple?: boolean;  // also shown in Simple mode
+  adv?: boolean;     // fine-tuning control: Pro mode, in its own section
 }
 
 const pct = (k: string, label: string, min: number, max: number, def: number, step = 0.01): PDef =>
@@ -83,18 +84,36 @@ export const LOOK_BY_ID: Record<string, Look> = Object.fromEntries(LOOKS.map(l =
 // denoise, compression-artifact and banding removal. Resolution: edge-directed upscale (never past the size the clip is shown
 // at). Detail: sharpen, deblur, clarity. Light & colour: shadow and highlight recovery, vibrance. Finish: film grain.
 export const ENHANCE: PDef[] = [
+  // simple controls (also shown in Simple mode)
+  { ...pct('amt', 'Strength', 0, 1.5, 1), group: 'Overall', simple: true },
   { ...num('scale', 'Upscale', 1, 4, 1, 0.25, '×'), group: 'Resolution', simple: true },
-  { ...pct('den', 'Noise', 0, 1, 0.3), group: 'Clean up', simple: true },
-  { ...pct('tmp', 'Temporal noise', 0, 1, 0.4), group: 'Clean up' },
-  { ...pct('deb', 'Compression blocks', 0, 1, 0), group: 'Clean up' },
-  { ...pct('ban', 'Banding', 0, 1, 0), group: 'Clean up' },
-  { ...pct('det', 'Sharpen', 0, 1, 0.35), group: 'Detail', simple: true },
-  { ...pct('dbl', 'Deblur', 0, 1, 0), group: 'Detail' },
-  { ...pct('clr', 'Clarity', 0, 1, 0), group: 'Detail', simple: true },
-  { ...pct('shd', 'Lift shadows', 0, 1, 0), group: 'Light & colour', simple: true },
-  { ...pct('hil', 'Recover highlights', 0, 1, 0), group: 'Light & colour' },
-  { ...pct('vib', 'Vibrance', 0, 1, 0), group: 'Light & colour', simple: true },
-  { ...pct('gra', 'Film grain', 0, 1, 0), group: 'Finish' },
+  { ...pct('den', 'Noise', 0, 1.5, 0.3), group: 'Clean up', simple: true },
+  { ...pct('tmp', 'Temporal noise', 0, 1.2, 0.4), group: 'Clean up' },
+  { ...pct('deb', 'Blocking', 0, 1.5, 0), group: 'Clean up' },
+  { ...pct('ban', 'Banding', 0, 1.5, 0), group: 'Clean up' },
+  { ...pct('det', 'Sharpen', 0, 1.5, 0.35), group: 'Detail', simple: true },
+  { ...pct('dbl', 'Deblur', 0, 1.5, 0), group: 'Detail' },
+  { ...pct('clr', 'Clarity', 0, 1.5, 0), group: 'Detail', simple: true },
+  { ...pct('shd', 'Lift shadows', 0, 1.5, 0), group: 'Light & colour', simple: true },
+  { ...pct('hil', 'Highlights', 0, 1.5, 0), group: 'Light & colour' },
+  { ...pct('vib', 'Vibrance', 0, 1.5, 0), group: 'Light & colour', simple: true },
+  { ...pct('gra', 'Film grain', 0, 1.5, 0), group: 'Finish' },
+  // fine-tuning (Pro mode, "Fine-tune" section). Defaults reproduce the behaviour of the simple controls.
+  { ...pct('dnc', 'Colour blend', 0.5, 2, 1), group: 'Noise engine', adv: true },
+  { ...pct('dpr', 'Keep detail', 0, 1, 0.4), group: 'Noise engine', adv: true },
+  { ...num('nsr', 'Search range', 0, 3, 0, 1, ' px'), group: 'Noise engine', adv: true },
+  { ...num('tmr', 'Motion range', 1, 3, 2, 1, ' px'), group: 'Temporal engine', adv: true },
+  { ...pct('tgd', 'Ghost guard', 0, 1, 0.25), group: 'Temporal engine', adv: true },
+  { ...pct('ups', 'Edge focus', 0, 1, 0.5), group: 'Upscaler', adv: true },
+  { ...pct('shr', 'Sharpen size', 0, 1, 0), group: 'Detail engine', adv: true },
+  { ...pct('hal', 'Halo guard', 0, 1, 0.75), group: 'Detail engine', adv: true },
+  { ...num('dbs', 'Deblur size', 1, 4, 2, 0.25, ' px'), group: 'Detail engine', adv: true },
+  { ...pct('clz', 'Clarity size', 0, 1, 0.5), group: 'Detail engine', adv: true },
+  { ...pct('blk', 'Black point', 0, 0.2, 0), group: 'Tone engine', adv: true },
+  { ...pct('wht', 'White point', 0.8, 1, 1), group: 'Tone engine', adv: true },
+  { ...num('gam', 'Midtones', -1, 1, 0, 0.05), group: 'Tone engine', adv: true },
+  { ...pct('skn', 'Skin guard', 0, 1, 0.65), group: 'Tone engine', adv: true },
+  { ...num('grs', 'Grain size', 0.5, 4, 1, 0.25, '×'), group: 'Grain engine', adv: true },
 ];
 export const ENHANCE_KEYS = ENHANCE.map(d => d.k);
 export interface EnhancePreset { id: string; name: string; blurb: string; p: Record<string, number> }
@@ -110,7 +129,7 @@ export const ENHANCE_PRESETS: EnhancePreset[] = [
 /** Every enhance setting for a preset: anything the preset doesn't name goes to "off" (upscale to 1×). */
 export function enhanceValues(p: Record<string, number>): Record<string, number> {
   const out: Record<string, number> = {};
-  for (const d of ENHANCE) out[d.k] = Math.min(d.max, Math.max(d.min, p[d.k] ?? (d.k === 'scale' ? 1 : 0)));
+  for (const d of ENHANCE) out[d.k] = Math.min(d.max, Math.max(d.min, p[d.k] ?? (d.adv || d.k === 'amt' || d.k === 'scale' ? d.def : 0)));
   return out;
 }
 

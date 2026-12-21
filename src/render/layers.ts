@@ -1,6 +1,6 @@
 import type { Clip, Project, Blend } from '../core/types';
 import { valueAt, hexToRgb, srcTimeAt } from '../core/clipmath';
-import { LOOK_BY_ID } from '../core/catalog';
+import { LOOK_BY_ID, ENHANCE } from '../core/catalog';
 import { ease01, clamp, lerp } from '../core/ease';
 import type { GPULayer, UVal } from './compositor';
 import { rasterText, rasterShape, rasterRec, textStepCount, type Raster } from './raster';
@@ -221,12 +221,10 @@ export function buildLayers(p: Project, t: number, prov: Provider): GPULayer[] {
 
     let enh: GPULayer['enh'];
     if ((c.kind === 'video' || c.kind === 'image') && fxOn('enhance')) {
-      enh = {
-        scale: fv('enhance', 'scale'), den: fv('enhance', 'den'), tmp: c.kind === 'video' ? fv('enhance', 'tmp') : 0,
-        deb: fv('enhance', 'deb'), ban: fv('enhance', 'ban'), det: fv('enhance', 'det'), dbl: fv('enhance', 'dbl'), clr: fv('enhance', 'clr'),
-        shd: fv('enhance', 'shd'), hil: fv('enhance', 'hil'), vib: fv('enhance', 'vib'), gra: fv('enhance', 'gra'),
-        t: t, dt: 1 / Math.max(1, p.fps),
-      };
+      const v: Record<string, number> = {};
+      for (const d of ENHANCE) v[d.k] = fv('enhance', d.k);
+      if (c.kind !== 'video') v.tmp = 0;
+      enh = { v, t: t, dt: 1 / Math.max(1, p.fps) };
     }
 
     out.push({

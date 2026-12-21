@@ -3,12 +3,8 @@ import { VERT_LAYER, VERT_FULL, FRAG_LAYER, FRAG_FAST, FRAG_COPY, FRAG_ENH_DEN, 
 export type UVal = number | number[];
 
 /** Quality enhancer settings for one layer (see ENHANCE in the catalog). `t` is the clip-local time of this frame. */
-export interface EnhParams {
-  scale: number; den: number; tmp: number; deb: number; ban: number;        // resolution and clean-up
-  det: number; dbl: number; clr: number;                                    // sharpen, deblur, clarity
-  shd: number; hil: number; vib: number; gra: number;                       // light recovery (shadows, highlights), vibrance, grain
-  t: number; dt: number;
-}
+/** Quality enhancer settings for one layer: the values of ENHANCE in the catalog by key, plus the clip-local time of this frame. */
+export interface EnhParams { v: Record<string, number>; t: number; dt: number }
 
 export interface GPULayer {
   kind: 'tex' | 'gen' | 'adjust';
@@ -275,16 +271,19 @@ export class Compositor {
       } catch (err) { console.error('enhance shaders', err); this.enhFailed = true; return null; }
     }
     const P = L.enh!; const draft = this.draft;
+    const V = P.v, amt = V.amt ?? 1;
     const W0 = e.w, H0 = e.h;
-    const den = P.den, tmp = draft ? 0 : P.tmp, deb = P.deb;
-    const det = P.det, ban = P.ban, dbl = P.dbl, vib = P.vib;
-    const clr = draft ? 0 : P.clr, shd = draft ? 0 : P.shd, hil = draft ? 0 : P.hil, gra = P.gra;
+    const S = (x: number) => Math.min(2, Math.max(0, x * amt));          // every strength is scaled by the master slider and capped at 2
+    const den = S(V.den), tmp = draft ? 0 : S(V.tmp), deb = S(V.deb);
+    const det = S(V.det), ban = S(V.ban), dbl = S(V.dbl), vib = S(V.vib);
+    const clr = draft ? 0 : S(V.clr), shd = draft ? 0 : S(V.shd), hil = draft ? 0 : S(V.hil), gra = S(V.gra);
+    const lev = V.blk > 0.0005 || V.wht < 0.9995 || Math.abs(V.gam) > 0.001;
     const needDen = den > 0.001 || tmp > 0.001 || deb > 0.001;
     const needBase = clr > 0.001 || shd > 0.001 || hil > 0.001;
-    const needFin = needBase || det > 0.001 || ban > 0.001 || dbl > 0.001 || vib > 0.001 || gra > 0.001;
+    const needFin = needBase || lev || det > 0.001 || ban > 0.001 || dbl > 0.001 || vib > 0.001 || gra > 0.001;
     // Layer sizes are in project pixels; the picture is drawn into a canvas that may be smaller (preview) or equal (export).
     const k = this.W / Math.max(1, this.pw);
-    let s = draft ? 1 : Math.max(1, Math.min(P.scale, Math.max(Math.abs(L.sw) * k / W0, Math.abs(L.sh) * k / H0)));
+    let s = draft ? 1 : Math.max(1, Math.min(V.scale, Math.max(Math.abs(L.sw) * k / W0, Math.abs(L.sh) * k / H0)));
     s = Math.max(1, Math.min(s, Math.min(this.maxTex, 8192) / Math.max(W0, H0), Math.sqrt(16_777_216 / (W0 * H0))));
     const up = s > 1.02;
     const ow = up ? Math.round(W0 * s) : W0, oh = up ? Math.round(H0 * s) : H0;
@@ -320,8 +319,9 @@ export class Compositor {
       this.setU(pr.den, 'uTex', 0); this.setU(pr.den, 'uPrev', 1);
       this.setU(pr.den, 'uDen', den); this.setU(pr.den, 'uTmp', tmp); this.setU(pr.den, 'uDeb', deb);
       this.setU(pr.den, 'uHasPrev', prev ? 1 : 0);
-      this.setU(pr.den, 'uR', draft ? 1 : den > 0.55 ? 3 : 2);          // how far to look for matching patches
-      this.setU(pr.den, 'uSR', draft ? 0 : 2);                           // how far a pixel may have moved between frames
+      this.setU(pr.den, 'uR', draft ? 1 : V.nsr >= 1 ? Math.min(4, Math.round(V.nsr)) : den > 0.55 ? 3 : 2);   // how far to look for matching patches
+      this.setU(pr.den, 'uSR', draft ? 0 : Math.round(V.tmr));                                          // how far a pixel may have moved between frames
+      this.setU(pr.den, 'uDnc', Math.max(0.5, V.dnc)); this.setU(pr.den, 'uDpr', V.dpr); this.setU(pr.den, 'uTgd', V.tgd);
       this.drawQuad();
       stage = { tex: dst.tex, w: W0, h: H0 };
     }
@@ -330,7 +330,7 @@ export class Compositor {
       bind(dst);
       gl.useProgram(pr.up.p);
       gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stage.tex);
-      this.setU(pr.up, 'uTex', 0); this.setU(pr.up, 'uSrc', [W0, H0]); this.setU(pr.up, 'uOut', [ow, oh]);
+      this.setU(pr.up, 'uTex', 0); this.setU(pr.up, 'uSrc', [W0, H0]); this.setU(pr.up, 'uOut', [ow, oh]); this.setU(pr.up, 'uUps', V.ups);
       this.drawQuad();
       stage = { tex: dst.tex, w: ow, h: oh };
     }
@@ -345,8 +345,8 @@ export class Compositor {
         gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stage.tex);
         this.setU(pr.down, 'uTex', 0);
         this.drawQuad();
-        const sig = Math.max(1.5, Math.min(4.5, 0.016 * Math.min(qw, qh)));
-        const rad = Math.min(14, Math.ceil(sig * 3));
+        const sig = Math.max(1.5, Math.min(8, 0.016 * Math.min(qw, qh) * (0.4 + 1.2 * V.clz)));
+        const rad = Math.min(24, Math.ceil(sig * 3));
         gl.useProgram(pr.gauss.p);
         this.setU(pr.gauss, 'uTex', 0); this.setU(pr.gauss, 'uSig', sig); this.setU(pr.gauss, 'uRad', rad);
         bind(q1); gl.bindTexture(gl.TEXTURE_2D, q0.tex); this.setU(pr.gauss, 'uDir', [1, 0]); this.drawQuad();
@@ -362,6 +362,8 @@ export class Compositor {
       this.setU(pr.fin, 'uDet', det); this.setU(pr.fin, 'uBan', ban); this.setU(pr.fin, 'uDbl', dbl);
       this.setU(pr.fin, 'uClr', clr); this.setU(pr.fin, 'uShd', shd); this.setU(pr.fin, 'uHil', hil);
       this.setU(pr.fin, 'uVib', vib); this.setU(pr.fin, 'uGra', gra);
+      this.setU(pr.fin, 'uShr', V.shr); this.setU(pr.fin, 'uHal', V.hal); this.setU(pr.fin, 'uDbs', V.dbs); this.setU(pr.fin, 'uBlk', V.blk);
+      this.setU(pr.fin, 'uWht', V.wht); this.setU(pr.fin, 'uGam', V.gam); this.setU(pr.fin, 'uSkn', V.skn); this.setU(pr.fin, 'uGrs', V.grs);
       this.setU(pr.fin, 'uSeed', Math.round(P.t / Math.max(1e-6, P.dt)) % 997);
       this.drawQuad();
       stage = { tex: dst.tex, w: stage.w, h: stage.h };

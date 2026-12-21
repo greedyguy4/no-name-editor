@@ -20,14 +20,24 @@ contrast, saturation and white balance. Every value stays adjustable afterwards,
 
 Presets: Clean up, Phone video, Upscale 2x, Restore old footage, Low light, Cinematic polish, Sharpen only.
 
+Strength: **Strength** is a master slider (0 to 150%) that scales every cleaning and detail control at once, and each control goes up to 150%,
+so footage that needs more than a preset gives can be pushed well past it. In **Pro** mode a second section, **Enhancer fine-tuning**, opens up the engines:
+
+- Noise engine: colour blend, keep detail (how much fine texture the filter protects), search range (0 = automatic).
+- Temporal engine: motion range (up to 3 px between frames) and ghost guard.
+- Upscaler: edge focus. Detail engine: sharpen size, halo guard, deblur size, clarity size.
+- Tone engine: black point, white point, midtones and skin guard (a final levels pass). Grain engine: grain size.
+
+"Reset fine-tuning" puts those back to their defaults without touching the main sliders.
+
 What it does, on the GPU, before the picture is scaled to the canvas:
 
 - **Noise**: patch-based (non-local means) denoise in luma and colour, so flat areas and noise smooth out while edges and texture keep their shape.
 - **Temporal noise**: searches the previous cleaned frame for where each pixel moved, so slow pans and moving subjects still get averaged over time without ghosting (playback and export).
-- **Compression blocks** and **Banding**: hides the 8x8 block grid of compressed video and smooths gradients.
+- **Blocking** and **Banding**: hides the 8x8 block grid of compressed video and smooths gradients.
 - **Upscale**: edge-directed scaling up to 4x. It never goes past the size the clip is shown at, so the preview stays fast and export uses the full output size.
 - **Sharpen**, **Deblur** and **Clarity**: contrast-adaptive sharpening with a halo limit, a stronger deblur for soft footage, and local contrast.
-- **Lift shadows**, **Recover highlights** and **Vibrance**: light recovery against a smooth base layer, and saturation that protects skin tones.
+- **Lift shadows**, **Highlights** and **Vibrance**: light recovery against a smooth base layer, and saturation that protects skin tones.
 - **Film grain**: fine grain to stop heavily cleaned footage from looking plastic.
 
 On test pictures with known noise this raised accuracy by roughly 10 dB (a clean picture is the reference). It is classical image processing,

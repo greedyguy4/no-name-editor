@@ -69,7 +69,11 @@ export class Inspector {
       if (c.kind === 'shape') frag.push(this.sec('shape', 'Shape', this.shapeSection(c)));
       if (c.kind === 'gen') frag.push(this.sec('gen', 'Overlay', this.genSection(c)));
       if (vis) frag.push(this.sec('frame', 'Frame', this.frameSection(c)));
-      if (vis) frag.push(this.sec('quality', 'Quality enhancer', this.qualitySection(c, pro)));
+      if (vis) {
+        frag.push(this.sec('quality', 'Quality enhancer', this.qualitySection(c, pro)));
+        const fine = pro && c.fx.some(x => x.id === 'enhance') ? this.fineTuneSection(c) : [];
+        if (fine.length) frag.push(this.sec('qualityfine', 'Enhancer fine-tuning', fine));
+      }
       if (layer && c.kind !== 'adjust') frag.push(this.sec('xf', 'Position & size', this.transformSection(c, pro)));
       if (c.kind === 'video' || c.kind === 'audio') frag.push(this.sec('speed', 'Speed', this.speedSection(c)));
       if (layer) frag.push(this.sec('blend', c.kind === 'adjust' ? 'Opacity' : 'Overlay & blend', this.blendSection(c)));
@@ -361,7 +365,7 @@ export class Inspector {
     }
     let group = '';
     for (const d of ENHANCE) {
-      if ((!pro && !d.simple) || (c.kind === 'image' && d.k === 'tmp')) continue;
+      if (d.adv || (!pro && !d.simple) || (c.kind === 'image' && d.k === 'tmp')) continue;
       if (d.group && d.group !== group) { group = d.group; out.push(h('div', { class: 'sub-head' }, group)); }
       out.push(this.slider(id, { ...d, k: `fx.enhance.${d.k}` }, { label: d.label }));
     }
@@ -369,6 +373,22 @@ export class Inspector {
     out.push(h('div', { class: 'hint' }, c.kind === 'video'
       ? 'Works on the original footage before it is scaled. Upscaling stops at the size the clip is shown at. Temporal noise compares neighbouring frames, so it acts during playback and export.'
       : 'Works on the original picture before it is scaled. Upscaling stops at the size the picture is shown at.'));
+    return out;
+  }
+
+  /** Pro: every engine setting behind the sliders above (search window, motion range, halo guard, levels, grain size ...). */
+  private fineTuneSection(c: Clip): Node[] {
+    const id = c.id; const out: Node[] = [];
+    let group = '';
+    for (const d of ENHANCE) {
+      if (!d.adv || (c.kind !== 'video' && (d.k === 'tmr' || d.k === 'tgd'))) continue;
+      if (d.group && d.group !== group) { group = d.group; out.push(h('div', { class: 'sub-head' }, group)); }
+      out.push(this.slider(id, { ...d, k: `fx.enhance.${d.k}` }, { label: d.label }));
+    }
+    out.push(btn('Reset fine-tuning', { class: 'mini', title: 'Put every fine-tuning value back to its default', onclick: () => store.edit(id, cc => {
+      const x = cc.fx.find(q => q.id === 'enhance'); if (x) for (const d of ENHANCE) if (d.adv) x.p[d.k] = d.def;
+    }) }));
+    out.push(h('div', { class: 'hint' }, 'The defaults suit most footage. Search range (0 = automatic) and motion range trade speed for accuracy; keep detail decides how much fine texture the noise filter protects, and colour blend how freely it smooths colour noise. Halo guard and ghost guard stop the sharpener and the temporal filter from leaving artefacts. Black point, white point and midtones are a final levels pass.'));
     return out;
   }
 
