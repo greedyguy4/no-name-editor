@@ -24,6 +24,7 @@ export const setPreviewIssue = (why: string) => { previewIssue = why; };
 export const getPreviewIssue = () => previewIssue;
 /** A short, plain explanation for a preview failure code. */
 export function previewIssueText(why: string): string {
+  if (/garbled/i.test(why)) return 'this graphics driver turned the video into noise';
   if (/blocked/i.test(why)) return 'the system blocked playback until you press play again';
   if (/timeout/i.test(why)) return 'the video decoder took too long to start';
   if (/webgl/i.test(why)) return 'WebGL 2 is not available in the render worker';

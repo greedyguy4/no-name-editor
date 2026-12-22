@@ -27,3 +27,13 @@ export function createGLCanvas(w = 16, h = 16): GLCanvas {
   if (typeof document !== 'undefined') { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
   throw new Error('WebGL2 is not available on this device');
 }
+
+/** WebKitGTK (Linux): the engine behind Tauri on Linux. Video and WebGL surfaces that are handed over directly (a <video> uploaded
+ *  as a texture, a WebGL canvas turned into a VideoFrame) go through GStreamer / DMABuf buffer sharing there, and on some graphics
+ *  drivers that shows up as noise, a black strip or a blank picture. Copying through an ordinary 2D canvas is always plain memory. */
+export const isWebKitGTK: boolean = (() => {
+  try {
+    const ua = navigator.userAgent;
+    return /AppleWebKit/.test(ua) && !/Chrome|Chromium|CriOS|Edg\/|Android|iPhone|iPad|Macintosh/.test(ua) && /Linux|X11/.test(ua);
+  } catch { return false; }
+})();

@@ -6,6 +6,7 @@ import type { MediaRef } from '../core/types';
 import { uid } from '../core/types';
 import { store } from '../core/store';
 import { setRTSource } from '../engine/rt';
+import { videoFrameIsGarbled } from '../engine/sanity';
 
 // Runtime (non-serialised) side of imported media: the File itself, preview URL, thumbnails, waveform.
 export interface Thumbs { frames: HTMLCanvasElement[]; times: number[] }
@@ -247,6 +248,8 @@ const proxyListeners = new Set<ProxyListener>();
 const proxyReadyListeners = new Set<(mediaId: string) => void>();
 export function onProxyChange(cb: ProxyListener) { proxyListeners.add(cb); return () => proxyListeners.delete(cb); }
 export function onProxyReady(cb: (mediaId: string) => void) { proxyReadyListeners.add(cb); return () => proxyReadyListeners.delete(cb); }
+/** Set when a smooth-preview copy was thrown away; shown in the diagnostics. */
+export let proxyProblem = '';
 export function proxiesEnabled(): boolean { try { return localStorage.getItem('nne.proxies') !== '0'; } catch { return true; } }
 export function setProxiesEnabled(on: boolean) { try { localStorage.setItem('nne.proxies', on ? '1' : '0'); } catch { /* ignore */ } if (on) for (const rt of mediaRT.values()) queueProxy(rt); }
 /** Overall state for the status chip: how many copies are being made and how far along they are. */
@@ -330,7 +333,19 @@ async function makeProxy(rt: MediaRT) {
     if (handle) { const f = await handle.getFile(); blob = new Blob([f], { type: mime }); }
     else { const buf = (target as BufferTarget).buffer; if (!buf) throw new Error('empty proxy'); blob = new Blob([buf], { type: mime }); }
     if (!blob.size) throw new Error('empty proxy');
-    rt.proxyBlob = blob; rt.proxyUrl = URL.createObjectURL(blob);
+    // Before the copy is used, check that this system really shows it as a picture. Some graphics drivers decode it as noise;
+    // then the original file is used instead (and no more copies are made on this machine).
+    const url = URL.createObjectURL(blob);
+    const bad = await videoFrameIsGarbled(url);
+    if (bad !== false) {
+      URL.revokeObjectURL(url);
+      if (bad === true) { proxyProblem = 'The smooth-preview copy decoded as noise on this graphics driver, so originals are used.'; try { localStorage.setItem('nne.proxies', '0'); } catch { /* ignore */ } }
+      else proxyProblem = 'The smooth-preview copy could not be played here, so originals are used.';
+      if (handle) await dir!.removeEntry(handle.name).catch(() => {});
+      rt.proxy = { state: 'failed', p: 0 };
+      return;
+    }
+    rt.proxyBlob = blob; rt.proxyUrl = url;
     rt.proxy = { state: 'ready', p: 1 };
     proxyReadyListeners.forEach(f => f(r.id));
   } catch (e) {

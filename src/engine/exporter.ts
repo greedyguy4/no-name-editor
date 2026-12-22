@@ -1,4 +1,4 @@
-import { createGLCanvas, type GLCanvas } from '../render/glcanvas';
+import { createGLCanvas, isWebKitGTK, type GLCanvas } from '../render/glcanvas';
 import {
   Input, ALL_FORMATS, BlobSource, CanvasSink, AudioSampleSink, Output, Mp4OutputFormat, WebMOutputFormat,
   CanvasSource, AudioSampleSource, AudioSample, getFirstEncodableVideoCodec, getFirstEncodableAudioCodec,
@@ -223,7 +223,11 @@ export async function exportProject(
   const prov = new ExportProvider(comp);
 
   const output = new Output({ format: fmt, target: sink.target });
-  const vsrc = new CanvasSource(canvas, { codec: vcodec, bitrate, keyFrameInterval: range?.keyInt ?? 2 });
+  // On WebKitGTK a frame is taken from a 2D canvas that the finished picture was copied into, never straight from the WebGL canvas.
+  const bridge = isWebKitGTK && typeof document !== 'undefined' ? document.createElement('canvas') : null;
+  const bctx = bridge ? bridge.getContext('2d', { alpha: false }) : null;
+  if (bridge) { bridge.width = W; bridge.height = H; }
+  const vsrc = new CanvasSource(bridge ?? canvas, { codec: vcodec, bitrate, keyFrameInterval: range?.keyInt ?? 2 });
   output.addVideoTrack(vsrc, { frameRate: fps });
   let asrc: AudioSampleSource | null = null;
   if (acodec) { asrc = new AudioSampleSource({ codec: acodec, bitrate: 192_000 }); output.addAudioTrack(asrc); }
@@ -250,6 +254,7 @@ export async function exportProject(
       }
       const layers = buildLayers(p, t, prov);
       comp.render(layers, [bgr, bgg, bgb], p.w, p.h);
+      if (bctx) bctx.drawImage(canvas as CanvasImageSource, 0, 0, W, H);
       await vsrc.add((f - F0) / fps, 1 / fps);
 
       if (asrc) {

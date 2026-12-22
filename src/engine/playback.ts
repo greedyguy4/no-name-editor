@@ -8,6 +8,9 @@ import { mediaRT, onProxyReady } from '../media/media';
 import { LEVELS, startLevel, setPreviewIssue, previewIssueText, type PerfSnapshot } from './perf';
 import { previewCache } from './cache';
 import { CachePlayer, type PlayerCallbacks } from './cacheplayer';
+import { isWebKitGTK } from '../render/glcanvas';
+import { SinkFrames } from './sinkframes';
+import { looksGarbled } from './sanity';
 
 interface MediaEl {
   clip: string; media: string; kind: 'video' | 'audio';
@@ -15,6 +18,9 @@ interface MediaEl {
   gain?: GainNode; node?: MediaElementAudioSourceNode;
   dirty: boolean; frames: number; lastT: number; used: number; w: number; h: number;
   seekAt?: number; proxied?: boolean;
+  born: number; ever: boolean;             // when the element was made, and whether it ever showed a frame
+  want: number;                            // source time the clip needs now
+  useSink: boolean; sinkSlow?: boolean; sink?: SinkFrames; sinkSerial: number; garbleN: number;
 }
 
 /** Live preview: owns the GPU compositor, the <video>/<audio> elements and the playback clock. */
@@ -78,6 +84,7 @@ export class Engine implements Provider {
       fail: why => {
         console.warn('rendered preview unavailable:', why);
         setPreviewIssue(why);
+        if (why.startsWith('garbled')) previewCache.setMode('live');       // stay on live playback from now on (Settings can switch it back)
         this.pause(); this.forceLive = true;
         const detail = previewIssueText(why);
         this.onError(`The rendered preview could not play here${detail ? ` (${detail})` : ''}, so it is playing live instead.`);
@@ -97,7 +104,7 @@ export class Engine implements Provider {
       const fit = Math.min(box.w / p.w, box.h / p.h) * dpr;
       long = Math.min(1280, Math.max(360, Math.round(Math.max(p.w, p.h) * fit)));
     }
-    if (s === 0 && this.playing) long *= LEVELS[this.level].scale;
+    if (s === 0 && this.playing && !this.rendered) long *= LEVELS[this.level].scale;   // (a resize clears the canvas, which must keep showing the live frame while a rendered preview loads)
     this.pvLong = long;
     const k = Math.min(1, long / Math.max(p.w, p.h));
     const w = Math.max(2, Math.round(p.w * k)), h = Math.max(2, Math.round(p.h * k));
@@ -117,18 +124,33 @@ export class Engine implements Provider {
     const me = this.els.get(clip.id);
     if (!me || me.kind !== 'video') return has ? { src: null, w: rt.ref.w, h: rt.ref.h } : null;
     const v = me.el as HTMLVideoElement;
+    if (me.useSink && me.sink) {
+      const f = me.sink.request(me.want);
+      if (!f) return has ? { src: null, w: rt.ref.w, h: rt.ref.h } : null;
+      if (me.sinkSerial === me.sink.serial && has) return { src: null, w: me.w, h: me.h };
+      me.sinkSerial = me.sink.serial; me.w = f.width; me.h = f.height;
+      return { src: f as unknown as HTMLCanvasElement, w: f.width, h: f.height };
+    }
     const ready = v.readyState >= 2 && v.videoWidth > 0;
     if (ready && (me.dirty || !has)) {
       me.dirty = false; const vw = v.videoWidth, vh = v.videoHeight;
       // Don't push more pixels to the GPU than the preview can show: a 4K frame is cut down to the
       // preview size first (a cheap GPU copy), which makes a big difference on laptops and phones.
       const want = Math.max(640, this.pvLong), longSide = Math.max(vw, vh);
-      if (longSide > want * 1.15) {
-        const k = want / longSide, w = Math.round(vw * k), h = Math.round(vh * k);
+      if (isWebKitGTK || longSide > want * 1.15) {
+        const k = Math.min(1, want / longSide), w = Math.round(vw * k), h = Math.round(vh * k);
         let cv = this.scratch.get(clip.id);
         if (!cv) { cv = document.createElement('canvas'); this.scratch.set(clip.id, cv); }
         if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
         cv.getContext('2d', { alpha: false })!.drawImage(v, 0, 0, w, h);
+        // once per clip: if the copy is only noise, this system's player can't be trusted with this file
+        if (me.garbleN < 3 && v.readyState >= 2) {
+          me.garbleN++;
+          if (looksGarbled(cv, w, h)) {
+            const c = store.clip(me.clip); setPreviewIssue('garbled: the video player returned noise');
+            if (c) { this.useSink(me, c, mediaRT.get(me.media)?.ref.name ?? 'video'); this.requestRender(); }
+          }
+        }
         me.w = w; me.h = h; return { src: cv, w, h };
       }
       me.w = vw; me.h = vh; return { src: v, w: vw, h: vh };
@@ -145,22 +167,42 @@ export class Engine implements Provider {
     const rt = mediaRT.get(c.media ?? ''); if (!rt) return null;
     if (me && me.media !== c.media) { this.release(me); me = undefined; }
     // a small preview copy became ready: switch to it while paused (never in the middle of playback)
-    if (me && rt.proxyUrl && !me.proxied && !this.playing) { this.release(me); me = undefined; }
+    if (me && rt.proxyUrl && !me.proxied && !this.playing) { this.release(me, true); me = undefined; }   // (the last picture stays on screen until the new element has one)
     if (!me) {
       const kind = c.kind === 'video' ? 'video' : 'audio';
       const el = document.createElement(kind) as HTMLVideoElement | HTMLAudioElement;
       el.preload = 'auto'; (el as HTMLVideoElement).playsInline = true;
       el.src = rt.proxyUrl ?? rt.url;
       this.host.appendChild(el);
-      const m: MediaEl = { clip: c.id, media: c.media!, kind, el, dirty: true, frames: -1, lastT: -1, used: performance.now(), w: 0, h: 0, proxied: !!rt.proxyUrl };
+      const m: MediaEl = { clip: c.id, media: c.media!, kind, el, dirty: true, frames: -1, lastT: -1, used: performance.now(), w: 0, h: 0, proxied: !!rt.proxyUrl, born: performance.now(), ever: false, want: 0, useSink: false, sinkSerial: -1, garbleN: 0 };
       el.addEventListener('seeked', () => { m.dirty = true; });
-      el.addEventListener('loadeddata', () => { m.dirty = true; this.requestRender(); });
-      el.addEventListener('error', () => this.onError(`Couldn't play ${rt.ref.name}`));
+      el.addEventListener('loadeddata', () => {
+        m.ever = true; m.dirty = true;
+        if (m.useSink && m.sinkSlow) { m.useSink = false; m.sinkSlow = false; m.sink?.dispose(); m.sink = undefined; }   // it only needed a moment
+        this.requestRender();
+      });
+      // (taking the source away from a released element also raises 'error' in some engines: only report real failures)
+      el.addEventListener('error', () => {
+        if (this.els.get(c.id) !== m || !el.getAttribute('src')) return;
+        // the built-in player can't open this file: decode the frames ourselves
+        if (kind === 'video') { this.useSink(m, c, rt.ref.name); this.requestRender(); } else this.onError(`Couldn't play ${rt.ref.name}`);
+      });
       this.els.set(c.id, m); me = m;
+      // a player that hasn't shown anything after a few seconds is replaced by direct decoding until it does
+      if (kind === 'video') setTimeout(() => { if (this.els.get(c.id) === m && !m.ever && !m.useSink) { this.useSink(m, c, rt.ref.name, true); this.requestRender(); } }, 3500);
       if (this.ctx) this.attachAudio(me);
     }
     me.used = performance.now();
     return me;
+  }
+
+  /** Switch a clip from the <video> element to decoding frames directly (see sinkframes.ts). */
+  private useSink(me: MediaEl, c: Clip, name: string, slow = false) {
+    if (me.useSink) return;
+    const rt = mediaRT.get(c.media ?? ''); if (!rt) return;
+    me.useSink = true; me.sinkSlow = slow;
+    me.sink = new SinkFrames(rt.file, Math.max(640, this.pvLong), () => this.requestRender());
+    console.warn(`${name}: using direct frame decoding instead of the built-in video player`);
   }
 
   private attachAudio(me: MediaEl) {
@@ -175,11 +217,11 @@ export class Engine implements Provider {
     } catch { /* already attached */ }
   }
 
-  private release(me: MediaEl) {
+  private release(me: MediaEl, keepTexture = false) {
     try { me.el.pause(); me.el.removeAttribute('src'); me.el.load(); } catch { /* ignore */ }
-    me.node?.disconnect(); me.gain?.disconnect();
+    me.node?.disconnect(); me.gain?.disconnect(); me.sink?.dispose();
     me.el.remove(); this.els.delete(me.clip); this.scratch.delete(me.clip);
-    this.comp.dropTexture('c:' + me.clip);
+    if (!keepTexture) this.comp.dropTexture('c:' + me.clip);
   }
 
   private gc(activeIds: Set<string>) {
@@ -244,6 +286,7 @@ export class Engine implements Provider {
       const lt = t - c.start;
       const rt = mediaRT.get(c.media!)!;
       const want = clamp(srcTimeAt(c, Math.max(lt, soon ? -pre : lt)), 0, Math.max(0, rt.ref.dur - 0.04));
+      me.want = want;
       const el = me.el;
       const frozen = lt < 0 && c.src === 0 && !c.trans; void frozen;
       if (!on) {                                   // pre-roll: park at the first frame

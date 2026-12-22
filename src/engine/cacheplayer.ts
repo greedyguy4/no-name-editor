@@ -4,6 +4,7 @@
 
 import { store } from '../core/store';
 import { previewCache, segIndex, SEG, type Seg } from './cache';
+import { looksGarbled } from './sanity';
 
 const SILENT = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAIlYAAESsAAACABAAZGF0YQAAAAA=';
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
@@ -23,6 +24,7 @@ export class CachePlayer {
    *  If the copy fails the canvas stays transparent and the video underneath shows through. */
   private out: HTMLCanvasElement; private octx: CanvasRenderingContext2D | null;
   private token = 0;
+  private checked: Seg | null = null;
   private seekTo: number | null = null;
   private pre: { el: HTMLVideoElement; seg: Seg } | null = null;
   active = false;
@@ -126,6 +128,11 @@ export class CachePlayer {
         // ---- one video frame of playback
         await frame(); if (!live()) return;
         const el: HTMLVideoElement = v!; const lt = el.currentTime; this.paint(el);
+        // once per segment: a picture that is only noise means this graphics driver garbles decoded video
+        if (this.checked !== seg && lt > 0.12 && el.videoWidth > 1 && this.out.style.visibility === 'visible') {
+          this.checked = seg;
+          if (looksGarbled(this.out, this.out.width, this.out.height)) { cb.fail('garbled: the rendered picture decoded as noise'); return; }
+        }
         t = seg.t0 + lt; cb.time(t);
         if (el.ended || lt >= seg.dur - 0.012) { t = seg.t0 + seg.dur; continue; }
         if (el.paused && !el.seeking) void el.play().catch(() => { /* retried next frame */ });

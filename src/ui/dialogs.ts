@@ -5,7 +5,7 @@ import { TEXT_STYLES } from '../core/catalog';
 import { clipEnd } from '../core/clipmath';
 import { exportProject, type ExportOpts } from '../engine/exporter';
 import { openSink } from '../engine/sink';
-import { mediaRT, relink, isOffline, proxiesEnabled, setProxiesEnabled, onProxyChange } from '../media/media';
+import { mediaRT, relink, isOffline, proxiesEnabled, setProxiesEnabled, onProxyChange, proxyProblem } from '../media/media';
 import type { Engine } from '../engine/playback';
 import { gpuInfo, hostName, isLinux, getPreviewIssue } from '../engine/perf';
 import { previewCache, type PlayMode } from '../engine/cache';
@@ -233,7 +233,8 @@ export function openAbout(engine: Engine) {
       line('Can play', `H.264 ${dec('video/mp4; codecs="avc1.640028"')} · HEVC ${dec('video/mp4; codecs="hvc1.1.6.L93.B0"')} · VP9 ${dec('video/webm; codecs="vp9"')}`),
       line('Video encoder', 'VideoEncoder' in window ? 'available' : 'missing'),
       line('System', hostName()),
-      ...(getPreviewIssue() ? [line('Last preview problem', getPreviewIssue())] : [])),
+      ...(getPreviewIssue() ? [line('Last preview problem', getPreviewIssue())] : []),
+      ...(proxyProblem ? [line('Preview copies', proxyProblem)] : [])),
     ...(isLinux() && (dec('video/mp4; codecs="avc1.640028"') === 'no' || !('VideoEncoder' in window))
       ? [h('div', { class: 'hint warn' }, 'This system cannot play or encode H.264 yet. Install the GStreamer plugins (gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad and gstreamer1.0-libav on Debian and Ubuntu), restart the editor, and check again. WebM export works without them.')]
       : []),
