@@ -20,6 +20,7 @@ import { exportProject, createRig, type Rig, type ExportOpts } from './exporter'
 import { RenderWorker, WorkerDead, type RenderResult } from './renderclient';
 import { openSegSink, dirHandle, removeFile, removeAllFiles } from './segsink';
 import { isAndroid } from './perf';
+import { isWebKitGTK } from '../render/glcanvas';
 import type { Project } from '../core/types';
 
 export const SEG = 4;                 // seconds of timeline per segment
@@ -68,6 +69,8 @@ function segEnd(i: number, dur: number): number { return i >= segCount(dur) - 1 
 
 // ------------------------------------------------------------------------ cache
 export type PlayMode = 'rendered' | 'live';
+/** The rendered preview is played by <video> elements, which can't be trusted to show a picture on Linux (WebKitGTK): live only there. */
+export const canPlayRendered = !isWebKitGTK;
 const MODE_KEY = 'nne.playmode';
 
 interface Job { i: number; key: string; p: number; ac: AbortController }
@@ -109,7 +112,7 @@ export class PreviewCache {
   }
 
   // ---- settings
-  get mode(): PlayMode { try { return localStorage.getItem(MODE_KEY) === 'live' ? 'live' : 'rendered'; } catch { return 'rendered'; } }
+  get mode(): PlayMode { if (!canPlayRendered) return 'live'; try { return localStorage.getItem(MODE_KEY) === 'live' ? 'live' : 'rendered'; } catch { return 'rendered'; } }
   setMode(m: PlayMode) {
     try { localStorage.setItem(MODE_KEY, m); } catch { /* ignore */ }
     if (m === 'live') this.cancel(); else this.schedule(0);

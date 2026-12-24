@@ -4,6 +4,7 @@ import {
   CanvasSource, AudioSampleSource, AudioSample, getFirstEncodableVideoCodec, getFirstEncodableAudioCodec,
   type WrappedCanvas,
 } from 'mediabunny';
+import { needsWholeDecode, wholeSamples } from './sound';
 import type { Project, Clip } from '../core/types';
 import { Compositor } from '../render/compositor';
 import { buildLayers, visibleClips, preRoll, type Provider, type SourceInfo } from '../render/layers';
@@ -79,10 +80,12 @@ class AudioReader {
     const rt = getRT(clip.media!); if (!rt) return null;
     const input = new Input({ source: new BlobSource(rt.file), formats: ALL_FORMATS });
     const track = await input.getPrimaryAudioTrack();
-    if (!track || !(await track.canDecode())) { input.dispose(); return null; }
-    const first = await track.getFirstTimestamp();
-    const sink = new AudioSampleSink(track);   // AudioSample (WebCodecs) rather than AudioBuffer: works inside a worker too
-    const r = new AudioReader(input, sink.samples(Math.max(0, first + startSrc - 0.25), first + endSrc + 0.25));
+    const whole = !!track && needsWholeDecode(track);        // Linux, Vorbis and FLAC (see sound.ts)
+    if (!track || (!whole && !(await track.canDecode()))) { input.dispose(); return null; }
+    const first = whole ? 0 : await track.getFirstTimestamp();
+    // AudioSample (WebCodecs) rather than AudioBuffer: works inside a worker too
+    const samples = whole ? wholeSamples(rt.file) : new AudioSampleSink(track).samples(Math.max(0, first + startSrc - 0.25), first + endSrc + 0.25);
+    const r = new AudioReader(input, samples);
     r.first = first;
     return r;
   }

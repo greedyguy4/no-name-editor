@@ -81,7 +81,7 @@ newer (`libwebkit2gtk-4.1`) for WebGL 2 and WebCodecs. These releases ship it th
 Install the `.deb`, letting apt fetch the dependencies (WebKitGTK and the GStreamer plugins the video codecs need):
 
     sudo apt update
-    sudo apt install ./No-name-editor_0.1.0_amd64.deb
+    sudo apt install ./No-name-editor_0.1.1_amd64.deb
 
 If apt reports that `libwebkit2gtk-4.1-0` is too old, run `sudo apt full-upgrade` first (Ubuntu 22.04 and Debian 12 get the newer WebKitGTK as a security update).
 
@@ -90,8 +90,21 @@ The `.AppImage` needs no install: `chmod +x` it and run it (on Ubuntu 22.04 and 
 
 If a video will not import or export as H.264, the GStreamer plugins are missing: install `gstreamer1.0-plugins-good`,
 `gstreamer1.0-plugins-bad` and `gstreamer1.0-libav`, restart, and check File > About and diagnostics, which lists what the system can
-decode and encode and the last reason the rendered preview fell back to live playback, if it ever did. With the proprietary NVIDIA driver
-the app starts WebKitGTK in its compatibility renderer automatically; set `WEBKIT_DISABLE_DMABUF_RENDERER=0` to override.
+decode and encode.
+
+### How Linux differs
+
+Graphics and video drivers on Linux can hand WebKitGTK damaged or blank frames without reporting an error, so the app avoids the paths
+where that happens:
+
+- The preview is always live. The editor decodes picture and sound itself; the system's media player is not used, and there is no
+  pre-rendered preview.
+- Small preview copies of big clips are off (they can be switched on in File > About and diagnostics).
+- Video is decoded and encoded in software, and finished frames reach the screen through shared memory. With the proprietary NVIDIA
+  driver the compatibility renderer is also used.
+
+To try the faster paths on a machine where they work, start the app from a terminal with `WEBKIT_DMABUF_RENDERER_FORCE_SHM=0`,
+`WEBKIT_DISABLE_DMABUF_RENDERER=0`, or your own `GST_PLUGIN_FEATURE_RANK`.
 
 ## Build the Linux app
 
@@ -178,7 +191,8 @@ must be signed with the same key. For the Play Store use `--aab` instead of `--a
 ## How the preview stays smooth
 
 Compositing an edit live (decode, effects, draw, all inside one frame) is more than many phones and laptops can do,
-so the preview works the way After Effects and Premiere do. It always renders ahead and plays the result:
+so on Windows and Android the preview works the way After Effects and Premiere do. It renders ahead and plays the result
+(Linux always composites live, see above):
 
 - The timeline is cut into 4 second parts. A **background worker** renders them with the same renderer as Export, at a
   small size, into the app's private storage, so the editor never freezes while it renders.

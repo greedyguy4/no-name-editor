@@ -5,10 +5,10 @@ import { TEXT_STYLES } from '../core/catalog';
 import { clipEnd } from '../core/clipmath';
 import { exportProject, type ExportOpts } from '../engine/exporter';
 import { openSink } from '../engine/sink';
-import { mediaRT, relink, isOffline, proxiesEnabled, setProxiesEnabled, onProxyChange, proxyProblem } from '../media/media';
+import { mediaRT, relink, isOffline, proxiesEnabled, setProxiesEnabled, onProxyChange } from '../media/media';
 import type { Engine } from '../engine/playback';
 import { gpuInfo, hostName, isLinux, getPreviewIssue } from '../engine/perf';
-import { previewCache, type PlayMode } from '../engine/cache';
+import { previewCache, canPlayRendered, type PlayMode } from '../engine/cache';
 
 // ------------------------------------------------------------------ modal
 export interface ModalHandle { el: HTMLElement; close(): void; body: HTMLElement }
@@ -233,20 +233,20 @@ export function openAbout(engine: Engine) {
       line('Can play', `H.264 ${dec('video/mp4; codecs="avc1.640028"')} · HEVC ${dec('video/mp4; codecs="hvc1.1.6.L93.B0"')} · VP9 ${dec('video/webm; codecs="vp9"')}`),
       line('Video encoder', 'VideoEncoder' in window ? 'available' : 'missing'),
       line('System', hostName()),
-      ...(getPreviewIssue() ? [line('Last preview problem', getPreviewIssue())] : []),
-      ...(proxyProblem ? [line('Preview copies', proxyProblem)] : [])),
+      ...(getPreviewIssue() ? [line('Last preview problem', getPreviewIssue())] : [])),
     ...(isLinux() && (dec('video/mp4; codecs="avc1.640028"') === 'no' || !('VideoEncoder' in window))
       ? [h('div', { class: 'hint warn' }, 'This system cannot play or encode H.264 yet. Install the GStreamer plugins (gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad and gstreamer1.0-libav on Debian and Ubuntu), restart the editor, and check again. WebM export works without them.')]
       : []),
     ...(gpu.software ? [h('div', { class: 'hint warn' }, 'This computer is drawing the preview on the processor because no graphics acceleration is available. The preview runs at a lower size to stay smooth. Export is not affected. Updating the graphics driver usually fixes this.')] : []),
     h('h4', null, 'Preview'), live,
     h('h4', null, 'Playback'),
+    ...(!canPlayRendered ? [h('div', { class: 'hint' }, 'On Linux the preview draws your edit live, from frames the editor decodes itself. Export is always full quality.')] : [
     h('div', { class: 'diag-actions' }, ...(['rendered', 'live'] as PlayMode[]).map(m =>
       btn({ rendered: 'Rendered (recommended)', live: 'Live' }[m], { class: previewCache.mode === m ? 'primary' : '', onclick: ev => {
         previewCache.setMode(m); (ev.currentTarget as HTMLElement).parentElement!.querySelectorAll('button').forEach(b => b.classList.remove('primary')); (ev.currentTarget as HTMLElement).classList.add('primary');
       } }))),
     h('div', { class: 'hint' }, 'Rendered plays a finished copy of your edit that is prepared ahead of the playhead and refreshed automatically after every change, so it is smooth on any device. Live draws the edit as it plays, which can stutter on heavy edits.'),
-    cacheLine,
+    cacheLine]),
     h('div', { class: 'diag-actions' },
       btn('Run speed test', { onclick: () => {
         result.textContent = 'Testing…';
@@ -258,7 +258,7 @@ export function openAbout(engine: Engine) {
         }, 30);
       } }),
       btn('Reset preview mode', { onclick: () => { engine.resetLevel(); paint(); toast('Preview mode reset', 'ok'); } }),
-      btn('Clear rendered preview', { onclick: () => { void previewCache.clear().then(paint); } })),
+      ...(canPlayRendered ? [btn('Clear rendered preview', { onclick: () => { void previewCache.clear().then(paint); } })] : [])),
     result,
     h('h4', null, 'Small preview copies'),
     h('label', { class: 'check' }, check, ' Make small copies of big or high frame rate clips for smooth playback'),

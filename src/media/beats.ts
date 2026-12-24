@@ -1,4 +1,5 @@
-import { Input, ALL_FORMATS, BlobSource, AudioBufferSink } from 'mediabunny';
+import { Input, ALL_FORMATS, BlobSource } from 'mediabunny';
+import { audioBuffers } from '../engine/sound';
 import type { Clip } from '../core/types';
 import { mediaRT } from './media';
 
@@ -18,9 +19,8 @@ export async function detectBeats(c: Clip): Promise<number[]> {
     const s0 = c.src, s1 = c.src + c.dur * spd;
     const HOP = 0.01; const n = Math.ceil((s1 - s0) / HOP) + 2;
     const low = new Float32Array(n), full = new Float32Array(n), cnt = new Float32Array(n);
-    const sink = new AudioBufferSink(track);
     let lp = 0, tick = 0;
-    for await (const { buffer, timestamp } of sink.buffers(s0, s1)) {
+    for await (const { buffer, timestamp } of audioBuffers(rt.file, track, s0, s1)) {
       const sr = buffer.sampleRate; const len = buffer.length; const ch = buffer.numberOfChannels;
       const data = [...Array(ch).keys()].map(i => buffer.getChannelData(i));
       const a = 1 - Math.exp((-2 * Math.PI * 160) / sr); // one-pole low-pass ≈160 Hz (kick / bass)
