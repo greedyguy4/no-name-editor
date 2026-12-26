@@ -8,6 +8,7 @@ import { store } from '../core/store';
 import { setRTSource } from '../engine/rt';
 import { isWebKitGTK } from '../render/glcanvas';
 import { audioBuffers } from '../engine/sound';
+import { stash } from './vault';
 
 // Runtime (non-serialised) side of imported media: the File itself, preview URL, thumbnails, waveform.
 export interface Thumbs { frames: HTMLCanvasElement[]; times: number[] }
@@ -132,6 +133,7 @@ export async function registerFile(f: Blob & { name?: string }, kind: MediaRef['
   } catch (e) { URL.revokeObjectURL(url); throw e; }
   mediaRT.set(ref.id, rt);
   store.addMediaRef(ref);
+  if (!ref.synth) void stash(f, ref.name, ref.size);
   if (ref.kind === 'video' || ref.kind === 'image') void genThumbs(rt);
   queueProxy(rt);
   if (ref.kind === 'audio') void ensurePeaks(ref.id);
@@ -150,7 +152,9 @@ export async function relink(files: File[]): Promise<number> {
     if (m.kind === 'lut') rt.lut = parseCube(await f.text());
     if (m.kind === 'image') rt.bitmap = await createImageBitmap(f);
     mediaRT.set(m.id, rt); n++;
+    void stash(f, m.name, m.size);
     if (m.kind === 'video' || m.kind === 'image') void genThumbs(rt);
+    queueProxy(rt);
     if (m.kind === 'audio') void ensurePeaks(m.id);
   }
   store.emit('media');

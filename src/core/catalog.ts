@@ -1,4 +1,5 @@
-import type { Blend, TextSpec } from './types';
+import type { Blend, TextSpec, EaseName } from './types';
+import { SHADER_TRANSITIONS, TRANSITION_GROUPS, type TransDir } from '../render/transitions';
 
 // Parameter definition used by the inspector (sliders), keyframing and defaults.
 export interface PDef {
@@ -137,15 +138,15 @@ export function enhanceValues(p: Record<string, number>): Record<string, number>
 export interface FxDef { id: string; name: string; cat: string; params: PDef[] }
 export const FX_DEFS: FxDef[] = [
   { id: 'enhance', name: 'Enhance', cat: 'Quality', params: ENHANCE },
-  { id: 'glitch', name: 'Glitch', cat: 'Glitch', params: [pct('amt', 'Amount', 0, 1, 0.5), num('spd', 'Speed', 0, 3, 1)] },
+  { id: 'glitch', name: 'Glitch', cat: 'Glitch', params: [pct('amt', 'Amount', 0, 1, 0.5), num('spd', 'Speed', 0, 5, 1)] },
   { id: 'rgbsplit', name: 'RGB split', cat: 'Glitch', params: [pct('amt', 'Amount', 0, 1, 0.4), { k: 'ang', label: 'Angle', min: -180, max: 180, step: 1, def: 0, unit: '°' }] },
-  { id: 'vhs', name: 'VHS', cat: 'Glitch', params: [pct('amt', 'Amount', 0, 1, 0.6)] },
+  { id: 'vhs', name: 'VHS', cat: 'Glitch', params: [pct('amt', 'Amount', 0, 1, 0.6), num('spd', 'Speed', 0, 5, 1, 0.05, '×')] },
   { id: 'wave', name: 'Wave', cat: 'Distort', params: [pct('amt', 'Amount', 0, 1, 0.5), num('freq', 'Frequency', 1, 30, 8, 0.1), num('spd', 'Speed', -5, 5, 2, 0.1)] },
   { id: 'mirror', name: 'Mirror', cat: 'Distort', params: [num('mode', 'Mode (1 H · 2 V · 3 quad)', 1, 3, 1, 1)] },
   { id: 'pixelate', name: 'Pixelate', cat: 'Distort', params: [num('size', 'Block size', 2, 160, 24, 1, 'px')] },
   { id: 'blur', name: 'Blur', cat: 'Blur & glow', params: [pct('amt', 'Amount', 0, 1, 0.3)] },
   { id: 'glow', name: 'Glow', cat: 'Blur & glow', params: [pct('amt', 'Amount', 0, 1, 0.5), pct('thr', 'Threshold', 0, 1, 0.55)] },
-  { id: 'shake', name: 'Camera shake', cat: 'Motion', params: [pct('amt', 'Amount', 0, 1, 0.5), num('spd', 'Speed', 0, 3, 1)] },
+  { id: 'shake', name: 'Camera shake', cat: 'Motion', params: [pct('amt', 'Amount', 0, 1, 0.5), num('spd', 'Speed', 0, 5, 1)] },
   { id: 'beatzoom', name: 'Beat zoom', cat: 'Motion', params: [pct('amt', 'Amount', 0, 1, 0.25), num('bpm', 'BPM', 40, 220, 120, 0.5)] },
   { id: 'flicker', name: 'Flicker', cat: 'Motion', params: [pct('amt', 'Amount', 0, 1, 0.5), num('rate', 'Rate', 1, 30, 12, 0.5)] },
   { id: 'invert', name: 'Invert', cat: 'Stylize', params: [pct('amt', 'Amount', 0, 1, 1)] },
@@ -172,21 +173,41 @@ export function pdefOf(key: string): PDef | undefined {
 export function defaultOf(key: string): number { return pdefOf(key)?.def ?? 0; }
 
 // ----------------------------------------------------------- in/out + transitions
-export interface AnimDef { id: string; name: string }
+export interface AnimDef { id: string; name: string; amt?: string; ease?: EaseName }
+export interface TransMeta extends AnimDef { group: string; dur: number; dirs?: TransDir[]; color?: string; soft?: number }
+
 export const ANIMS: AnimDef[] = [
-  { id: 'fade', name: 'Fade' }, { id: 'pop', name: 'Pop' }, { id: 'zoomIn', name: 'Zoom in' },
-  { id: 'zoomOut', name: 'Zoom out' }, { id: 'slideL', name: 'Slide from left' }, { id: 'slideR', name: 'Slide from right' },
-  { id: 'slideU', name: 'Slide from bottom' }, { id: 'slideD', name: 'Slide from top' }, { id: 'spin', name: 'Spin' },
-  { id: 'blur', name: 'Blur' }, { id: 'glitch', name: 'Glitch' }, { id: 'wipeL', name: 'Wipe right' },
-  { id: 'wipeR', name: 'Wipe left' }, { id: 'iris', name: 'Iris' },
+  { id: 'fade', name: 'Fade', ease: 'inout' }, { id: 'pop', name: 'Pop', ease: 'back' }, { id: 'zoomIn', name: 'Zoom in', amt: 'Zoom' },
+  { id: 'zoomOut', name: 'Zoom out', amt: 'Zoom' }, { id: 'slideL', name: 'Slide from left', amt: 'Distance' }, { id: 'slideR', name: 'Slide from right', amt: 'Distance' },
+  { id: 'slideU', name: 'Slide up', amt: 'Distance' }, { id: 'slideD', name: 'Slide down', amt: 'Distance' }, { id: 'spin', name: 'Spin in', amt: 'Spin' },
+  { id: 'blur', name: 'Blur in', amt: 'Blur' }, { id: 'glitch', name: 'Glitch', amt: 'Damage' }, { id: 'wipeL', name: 'Wipe →' }, { id: 'wipeR', name: 'Wipe ←' },
+  { id: 'iris', name: 'Circle reveal' },
 ];
-export const TRANSITIONS: AnimDef[] = [
-  { id: 'fade', name: 'Dissolve' }, { id: 'flash', name: 'Flash' }, { id: 'zoomIn', name: 'Zoom in' },
-  { id: 'zoomOut', name: 'Zoom out' }, { id: 'whip', name: 'Whip pan' }, { id: 'spin', name: 'Spin' },
-  { id: 'glitch', name: 'Glitch' }, { id: 'blur', name: 'Blur' }, { id: 'iris', name: 'Iris' },
-  { id: 'slideL', name: 'Push right' }, { id: 'slideR', name: 'Push left' }, { id: 'slideU', name: 'Push up' },
-  { id: 'slideD', name: 'Push down' }, { id: 'wipeL', name: 'Wipe right' }, { id: 'wipeR', name: 'Wipe left' },
-  { id: 'pop', name: 'Pop' },
+
+/** The ones that move only the arriving clip (see kernel() in render/layers.ts). */
+const SIMPLE: TransMeta[] = [
+  { id: 'fade', name: 'Dissolve', group: 'Basic', dur: 0.5, ease: 'inout' },
+  { id: 'flash', name: 'Flash', group: 'Basic', dur: 0.5, amt: 'Brightness' },
+  { id: 'pop', name: 'Pop', group: 'Basic', dur: 0.5, ease: 'back' },
+  { id: 'slideL', name: 'Slide right', group: 'Slide', dur: 0.5 }, { id: 'slideR', name: 'Slide left', group: 'Slide', dur: 0.5 },
+  { id: 'slideU', name: 'Slide up', group: 'Slide', dur: 0.5 }, { id: 'slideD', name: 'Slide down', group: 'Slide', dur: 0.5 },
+  { id: 'zoomIn', name: 'Zoom in', group: 'Camera', dur: 0.5, amt: 'Zoom' }, { id: 'zoomOut', name: 'Zoom out', group: 'Camera', dur: 0.5, amt: 'Zoom' },
+  { id: 'whip', name: 'Whip pan', group: 'Camera', dur: 0.4, amt: 'Strength' }, { id: 'spin', name: 'Spin', group: 'Camera', dur: 0.6, amt: 'Spin' },
+  { id: 'wipeL', name: 'Wipe →', group: 'Wipe', dur: 0.5 }, { id: 'wipeR', name: 'Wipe ←', group: 'Wipe', dur: 0.5 },
+  { id: 'iris', name: 'Circle open', group: 'Shape', dur: 0.5 },
+  { id: 'blur', name: 'Blur in', group: 'Blur', dur: 0.5, amt: 'Blur' },
+  { id: 'glitch', name: 'Glitch', group: 'Distort', dur: 0.5, amt: 'Damage' },
+];
+
+export const TRANSITIONS: TransMeta[] = [...SIMPLE, ...SHADER_TRANSITIONS]
+  .sort((a, b) => TRANSITION_GROUPS.indexOf(a.group) - TRANSITION_GROUPS.indexOf(b.group));
+export const TRANSITION_BY_ID: Record<string, TransMeta> = Object.fromEntries(TRANSITIONS.map(t => [t.id, t]));
+export const ANIM_BY_ID: Record<string, AnimDef> = Object.fromEntries(ANIMS.map(t => [t.id, t]));
+
+/** Choices for how an animation speeds up and slows down. */
+export const EASINGS: { id: EaseName; name: string }[] = [
+  { id: 'linear', name: 'Steady' }, { id: 'in', name: 'Start slow' }, { id: 'out', name: 'End slow' }, { id: 'inout', name: 'Smooth' },
+  { id: 'back', name: 'Overshoot' }, { id: 'bounce', name: 'Bounce' }, { id: 'elastic', name: 'Springy' },
 ];
 
 // ---------------------------------------------------------------- generators
@@ -197,18 +218,18 @@ export interface GenDef {
 const gp = (k: 'a' | 'b' | 'c' | 'd', label: string, min: number, max: number, def: number, step = 0.01): PDef =>
   ({ k: 'g.' + k, label, min, max, step, def });
 export const GENS: GenDef[] = [
-  { id: 'leak', name: 'Light leak', cat: 'Light', blend: 'screen', op: 1, dur: 4, colors: 0, params: [gp('a', 'Intensity', 0, 2, 1), gp('b', 'Speed', 0, 3, 1), gp('c', 'Cool tint', 0, 1, 0)] },
-  { id: 'burn', name: 'Film burn', cat: 'Light', blend: 'screen', op: 1, dur: 2.5, colors: 0, params: [gp('a', 'Intensity', 0, 2, 1), gp('b', 'Speed', 0, 3, 1)] },
-  { id: 'flare', name: 'Anamorphic flare', cat: 'Light', blend: 'screen', op: 1, dur: 3, colors: 0, params: [gp('a', 'Intensity', 0, 2, 1), gp('b', 'Speed', 0, 3, 0.5), gp('c', 'Streak', 0.2, 3, 1), gp('d', 'Warmth', 0, 1, 0)] },
-  { id: 'bokeh', name: 'Bokeh', cat: 'Light', blend: 'screen', op: 1, dur: 5, colors: 0, params: [gp('a', 'Intensity', 0, 2, 0.8), gp('b', 'Speed', 0, 3, 0.6), gp('c', 'Size', 0.3, 3, 1)] },
-  { id: 'sparkle', name: 'Sparkles', cat: 'Particles', blend: 'screen', op: 1, dur: 4, colors: 1, c1: '#fff2c0', params: [gp('a', 'Density', 0, 2, 1), gp('b', 'Twinkle speed', 0, 4, 1), gp('c', 'Size', 0.3, 3, 1)] },
-  { id: 'snow', name: 'Snow', cat: 'Particles', blend: 'normal', op: 1, dur: 5, colors: 0, params: [gp('a', 'Amount', 0, 2, 1), gp('b', 'Speed', 0, 3, 1), gp('c', 'Size', 0.3, 3, 1)] },
-  { id: 'rain', name: 'Rain', cat: 'Particles', blend: 'screen', op: 0.8, dur: 5, colors: 0, params: [gp('a', 'Amount', 0, 2, 1), gp('b', 'Speed', 0, 3, 1), gp('c', 'Slant', -1, 1, 0.2)] },
-  { id: 'confetti', name: 'Confetti', cat: 'Particles', blend: 'normal', op: 1, dur: 4, colors: 0, params: [gp('a', 'Amount', 0, 2, 1), gp('b', 'Speed', 0, 3, 1), gp('c', 'Size', 0.3, 3, 1)] },
-  { id: 'dust', name: 'Dust & scratches', cat: 'Film', blend: 'screen', op: 1, dur: 5, colors: 0, params: [gp('a', 'Amount', 0, 1, 0.6), gp('b', 'Speed', 0.2, 3, 1)] },
+  { id: 'leak', name: 'Light leak', cat: 'Light', blend: 'screen', op: 1, dur: 4, colors: 0, params: [gp('a', 'Intensity', 0, 2, 1), gp('b', 'Speed', 0, 5, 1), gp('c', 'Cool tint', 0, 1, 0)] },
+  { id: 'burn', name: 'Film burn', cat: 'Light', blend: 'screen', op: 1, dur: 2.5, colors: 0, params: [gp('a', 'Intensity', 0, 2, 1), gp('b', 'Speed', 0, 5, 1)] },
+  { id: 'flare', name: 'Anamorphic flare', cat: 'Light', blend: 'screen', op: 1, dur: 3, colors: 0, params: [gp('a', 'Intensity', 0, 2, 1), gp('b', 'Speed', 0, 5, 0.5), gp('c', 'Streak', 0.2, 3, 1), gp('d', 'Warmth', 0, 1, 0)] },
+  { id: 'bokeh', name: 'Bokeh', cat: 'Light', blend: 'screen', op: 1, dur: 5, colors: 0, params: [gp('a', 'Intensity', 0, 2, 0.8), gp('b', 'Speed', 0, 5, 0.6), gp('c', 'Size', 0.3, 3, 1)] },
+  { id: 'sparkle', name: 'Sparkles', cat: 'Particles', blend: 'screen', op: 1, dur: 4, colors: 1, c1: '#fff2c0', params: [gp('a', 'Density', 0, 2, 1), gp('b', 'Twinkle speed', 0, 6, 1), gp('c', 'Size', 0.3, 3, 1)] },
+  { id: 'snow', name: 'Snow', cat: 'Particles', blend: 'normal', op: 1, dur: 5, colors: 0, params: [gp('a', 'Amount', 0, 2, 1), gp('b', 'Speed', 0, 5, 1), gp('c', 'Size', 0.3, 3, 1)] },
+  { id: 'rain', name: 'Rain', cat: 'Particles', blend: 'screen', op: 0.8, dur: 5, colors: 0, params: [gp('a', 'Amount', 0, 2, 1), gp('b', 'Speed', 0, 5, 1), gp('c', 'Slant', -1, 1, 0.2)] },
+  { id: 'confetti', name: 'Confetti', cat: 'Particles', blend: 'normal', op: 1, dur: 4, colors: 0, params: [gp('a', 'Amount', 0, 2, 1), gp('b', 'Speed', 0, 5, 1), gp('c', 'Size', 0.3, 3, 1)] },
+  { id: 'dust', name: 'Dust & scratches', cat: 'Film', blend: 'screen', op: 1, dur: 5, colors: 0, params: [gp('a', 'Amount', 0, 1, 0.6), gp('b', 'Speed', 0.2, 5, 1)] },
   { id: 'grain', name: 'Film grain', cat: 'Film', blend: 'overlay', op: 0.5, dur: 5, colors: 0, params: [gp('a', 'Strength', 0, 1, 0.6), gp('b', 'Size', 0.5, 4, 1)] },
-  { id: 'vhsnoise', name: 'VHS noise', cat: 'Glitch', blend: 'normal', op: 1, dur: 4, colors: 0, params: [gp('a', 'Amount', 0, 1, 0.6), gp('b', 'Speed', 0, 3, 1)] },
-  { id: 'glitchbars', name: 'Glitch bars', cat: 'Glitch', blend: 'normal', op: 1, dur: 1.5, colors: 0, params: [gp('a', 'Amount', 0, 1, 0.6), gp('b', 'Speed', 0, 3, 1)] },
+  { id: 'vhsnoise', name: 'VHS noise', cat: 'Glitch', blend: 'normal', op: 1, dur: 4, colors: 0, params: [gp('a', 'Amount', 0, 1, 0.6), gp('b', 'Speed', 0, 5, 1)] },
+  { id: 'glitchbars', name: 'Glitch bars', cat: 'Glitch', blend: 'normal', op: 1, dur: 1.5, colors: 0, params: [gp('a', 'Amount', 0, 1, 0.6), gp('b', 'Speed', 0, 5, 1)] },
   { id: 'strobe', name: 'Strobe flash', cat: 'Colour', blend: 'normal', op: 0.8, dur: 1.5, colors: 1, c1: '#ffffff', params: [gp('a', 'Rate', 1, 30, 6, 0.5), gp('b', 'Duty', 0.05, 0.95, 0.35)] },
   { id: 'solid', name: 'Solid colour', cat: 'Colour', blend: 'normal', op: 1, dur: 3, colors: 1, c1: '#ffffff', params: [] },
   { id: 'gradient', name: 'Gradient', cat: 'Colour', blend: 'normal', op: 1, dur: 3, colors: 2, c1: '#2e3440', c2: '#a9b3c4', params: [gp('a', 'Angle', 0, 360, 90, 1)] },

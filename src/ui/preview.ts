@@ -6,6 +6,7 @@ import { ASPECTS, type Clip } from '../core/types';
 import { DND, type Payload } from './library';
 import { openCanvas, openAbout } from './dialogs';
 import { previewCache, segIndex } from '../engine/cache';
+import type { PlayRange } from './anim';
 
 type Handle = 'tl' | 'tr' | 'bl' | 'br' | 't' | 'b' | 'l' | 'r' | 'rot' | 'move';
 
@@ -44,6 +45,7 @@ export class Preview {
     this.engine.onPlayState = p => this.playBtn.replaceChildren(icon(p ? 'pause' : 'play', 20));
     this.engine.onError = m => toast(m, 'error', 6000);
     this.engine.onPerf = () => this.updatePerf();
+    window.addEventListener('nne:play-range', e => void this.playRange((e as CustomEvent<PlayRange>).detail));
 
     this.frame.addEventListener('pointerdown', e => { if (e.target === this.canvas || e.target === this.frame || e.target === this.safe) this.down(e, 'move'); });
     this.frame.addEventListener('dblclick', () => { const c = store.primary; if (c?.kind === 'text') window.dispatchEvent(new CustomEvent('nne:edit-text')); });
@@ -68,6 +70,25 @@ export class Preview {
   }
 
   // ---------------------------------------------------------------- transport
+  private rangeRun = 0;
+  /** Play one short stretch (an animation or a transition), then rest on a frame from inside it. */
+  private async playRange(r: PlayRange) {
+    const run = ++this.rangeRun;
+    this.engine.pause(); this.engine.seek(r.from);
+    await this.engine.play();
+    let last = r.from;
+    const watch = () => {
+      if (run !== this.rangeRun || !this.engine.playing) return;
+      const t = store.time, end = Math.min(r.to, store.duration - 0.02);
+      const wrapped = t < last - 0.2 && t < 0.2;                          // loop mode went back to the start
+      if (t >= end || wrapped) { this.engine.pause(); this.engine.seek(r.rest); return; }
+      if (t < last - 0.2 || t > last + 1) return;                         // the playhead was moved by hand: leave it alone
+      last = Math.max(last, t);
+      requestAnimationFrame(watch);
+    };
+    requestAnimationFrame(watch);
+  }
+
   private transport(): HTMLElement {
     this.playBtn = btn(icon('play', 20), { class: 'play-btn', title: 'Play / pause (Space)', onclick: () => this.engine.toggle() });
     this.timeEl = h('div', { class: 'time' });

@@ -1,6 +1,6 @@
 import { store } from '../core/store';
 import { toast } from './dom';
-import { restoreSynth } from '../media/synth';
+import { importEdit } from './session';
 import { offlineMedia, openRelink } from './dialogs';
 
 // Project files (.nne) are plain JSON that reference media by name – video bytes never go inside.
@@ -43,26 +43,29 @@ export async function saveProject(saveAs = false): Promise<boolean> {
   }
 }
 
+const baseName = (path: string) => path.split(/[\\/]/).pop()?.replace(/\.(nne|json)$/i, '') || undefined;
+
 function nameFrom(path: string) {
-  const base = path.split(/[\\/]/).pop()?.replace(/\.nne$/i, '');
+  const base = baseName(path);
   if (base && base !== store.project.name) { store.project.name = base; store.emit('ui'); }
 }
 
 export async function openProject(): Promise<boolean> {
   try {
-    let text: string | null = null;
+    let text: string | null = null; let base: string | undefined; let keepPath: string | null = null;
     if (isTauri()) {
       const { open } = await import('@tauri-apps/plugin-dialog');
       const { readTextFile } = await import('@tauri-apps/plugin-fs');
       const path = await open({ multiple: false, filters: [{ name: 'No name editor project', extensions: ['nne', 'json'] }] });
       if (!path || Array.isArray(path)) return false;
-      text = await readTextFile(path); curPath = path; curHandle = null;
+      text = await readTextFile(path); keepPath = path; base = baseName(path);
     } else {
       const f = await pickFile('.nne,.json,application/json');
       if (!f) return false;
-      text = await f.text(); curPath = null; curHandle = null;
+      text = await f.text(); base = baseName(f.name);
     }
-    await loadText(text);
+    await importEdit(text, base);
+    curPath = keepPath; curHandle = null;
     return true;
   } catch (e) { toast('Could not open: ' + (e as Error).message, 'error'); return false; }
 }
@@ -76,13 +79,6 @@ function pickFile(accept: string): Promise<File | null> {
   });
 }
 
-export async function loadText(text: string) {
-  store.load(text);
-  await restoreSynth();
-  store.emit('media');
-  afterLoad();
-}
-
 export function afterLoad() {
   const off = offlineMedia();
   if (off.length) {
@@ -91,14 +87,5 @@ export function afterLoad() {
   }
 }
 
-export function newProjectFile() {
-  curPath = null; curHandle = null;
-  store.reset();
-}
-
-/** Restore the last autosaved session on startup. */
-export async function restoreSession(): Promise<boolean> {
-  if (!store.loadAutosave()) return false;
-  await restoreSynth(); store.emit('media');
-  return true;
-}
+/** The open edit changed: a later "Save" must not write over the previous edit's file. */
+export function forgetFile() { curPath = null; curHandle = null; }

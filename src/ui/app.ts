@@ -6,7 +6,10 @@ import { Inspector } from './inspector';
 import { Timeline } from './timeline';
 import { Preview } from './preview';
 import { openExport, openRelink, openShortcuts, openCanvas, openCaptions, offlineMedia, openAbout } from './dialogs';
-import { saveProject, openProject, newProjectFile, restoreSession, afterLoad } from './files';
+import { saveProject, openProject, afterLoad } from './files';
+import { Home } from './home';
+import { save, startAutosave, currentId } from './session';
+import { recoverProjects } from '../core/projects';
 import { mediaRT, proxySummary, onProxyChange } from '../media/media';
 
 const TL_KEY = 'nne.tlheight';
@@ -17,7 +20,9 @@ export class App {
   readonly insp = new Inspector();
   readonly preview: Preview;
   readonly timeline: Timeline;
+  readonly home: Home;
   private empty: HTMLElement;
+  private shownEdit: string | null = null;
   private nameIn!: HTMLInputElement;
   private modeBtns: HTMLButtonElement[] = [];
 
@@ -33,10 +38,11 @@ export class App {
     });
     this.empty = this.emptyState();
     this.preview.el.appendChild(this.empty);
+    this.home = new Home({ entered: () => this.entered(), openFile: () => this.open() });
 
     const split = h('div', { class: 'split', title: 'Drag to resize the timeline' });
     this.root = h('div', { class: 'app' }, this.topbar(), this.lib.el, this.preview.el, this.insp.el, split, this.timeline.el, this.mobileTabs());
-    host.replaceChildren(this.root);
+    host.replaceChildren(this.root, this.home.el);
     this.initSplit(split);
     this.syncMode();
 
@@ -46,11 +52,11 @@ export class App {
       if (c === 'project' && document.activeElement !== this.nameIn) this.nameIn.value = store.project.name;
     });
     window.addEventListener('keydown', e => this.key(e));
+    window.addEventListener('nne:pick-transition', () => { this.lib.showTransitions(); if (matchMedia('(max-width: 900px)').matches) this.root.dataset.panel = 'lib'; });
     window.addEventListener('nne:edit-text', () => { const ta = this.insp.el.querySelector<HTMLTextAreaElement>('textarea.ta'); ta?.focus(); ta?.select(); });
-    window.addEventListener('beforeunload', e => { if (store.clips.length) { e.preventDefault(); } });
     // OS-level file drops anywhere else
     window.addEventListener('dragover', e => { if (e.dataTransfer?.types.includes('Files')) e.preventDefault(); });
-    window.addEventListener('drop', e => { if (e.dataTransfer?.files.length && !e.defaultPrevented) { e.preventDefault(); void this.lib.addFiles([...e.dataTransfer.files], true); } });
+    window.addEventListener('drop', e => { if (e.dataTransfer?.files.length && !e.defaultPrevented) { e.preventDefault(); if (!this.home.visible) void this.lib.addFiles([...e.dataTransfer.files], true); } });
     this.syncEmpty();
   }
 
@@ -63,7 +69,7 @@ export class App {
     const file = btn('File', { class: 'ghost', onclick: e => {
       const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
       contextMenu(r.left, r.bottom + 4, [
-        { label: 'New project', icon: 'plus', onclick: () => this.newProject() },
+        { label: 'All edits, or start a new one', icon: 'home', onclick: () => void this.goHome() },
         { label: 'Open project…  (Ctrl+O)', icon: 'folder', onclick: () => void this.open() },
         { label: 'Save  (Ctrl+S)', icon: 'save', onclick: () => void saveProject(false) },
         { label: 'Save as…', icon: 'save', onclick: () => void saveProject(true) },
@@ -81,6 +87,7 @@ export class App {
       ...(['simple', 'pro'] as const).map(m => { const b = h('button', { type: 'button', onclick: () => store.set('mode', m) }, m === 'simple' ? 'Simple' : 'Pro'); b.dataset.mode = m; this.modeBtns.push(b); return b; }));
     return h('header', { class: 'topbar' },
       h('div', { class: 'logo' }, 'No name editor'),
+      btn('Home', { icon: 'home', class: 'ghost', title: 'All your edits: open another or start a new one', onclick: () => void this.goHome() }),
       file, this.nameIn, h('span', { class: 'grow' }), this.proxyChip(), seg,
       btn('Export', { class: 'primary', title: 'Export video (Ctrl+E)', onclick: () => openExport(() => this.engine.pause()) }));
   }
@@ -184,17 +191,23 @@ export class App {
   }
 
   // --------------------------------------------------------------- project
-  private newProject() {
-    if (store.clips.length && !confirm('Start a new project? Unsaved changes will be lost.')) return;
-    this.engine.pause(); newProjectFile(); toast('New project', 'ok', 1200);
+  private async goHome() { this.engine.pause(); await save(); await this.home.show(); }
+  private async open() { this.engine.pause(); const ok = await openProject(); if (ok) this.entered(); return ok; }
+  /** An edit is on screen again: bring the parts that depend on it up to date. */
+  private entered() {
+    this.home.hide();
+    this.nameIn.value = store.project.name;
+    this.syncEmpty();
+    this.preview.layout();
+    this.engine.requestRender();
+    if (currentId() !== this.shownEdit) { this.shownEdit = currentId(); afterLoad(); }     // ask for missing files once per opening
   }
-  private async open() { this.engine.pause(); await openProject(); }
 
   // --------------------------------------------------------------- keyboard
   private key(e: KeyboardEvent) {
     const tgt = e.target as HTMLElement; const typing = tgt.matches('input:not([type=range]):not([type=checkbox]):not([type=color]), textarea, select, [contenteditable]');
     const mod = e.ctrlKey || e.metaKey; const k = e.key.toLowerCase();
-    if (document.querySelector('.modal-back')) return;
+    if (document.querySelector('.modal-back') || this.home.visible) return;
     if (mod && k === 's') { e.preventDefault(); void saveProject(e.shiftKey); return; }
     if (mod && k === 'o') { e.preventDefault(); void this.open(); return; }
     if (mod && k === 'e') { e.preventDefault(); openExport(() => this.engine.pause()); return; }
@@ -224,12 +237,10 @@ export class App {
 
   // ----------------------------------------------------------------- start
   async start() {
-    const restored = await restoreSession();
-    if (restored) afterLoad();
-    this.nameIn.value = store.project.name;
-    this.syncEmpty();
+    await recoverProjects();
+    startAutosave();
+    await this.home.show();
     this.preview.layout();
-    this.engine.requestRender();
     void mediaRT;
   }
 }

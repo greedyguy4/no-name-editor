@@ -39,6 +39,8 @@ export interface TextSpec {
   maxW: number;            // fraction of canvas width before wrapping
   mode: 'static' | 'type' | 'words' | 'pop';
   hl: string;              // highlight colour for 'words'
+  speed?: number;          // text effect speed, 1 = spread over the whole clip
+  delay?: number;          // seconds before the text effect starts
 }
 
 export interface ShapeSpec {
@@ -54,7 +56,16 @@ export interface ShapeSpec {
 
 export interface GenSpec { id: string; c1: string; c2: string; seed: number }
 
-export interface AnimSpec { type: string; dur: number }
+/** An in/out animation or a transition. Everything after `dur` is optional: left out, the built-in look is used. */
+export interface AnimSpec {
+  type: string;
+  dur: number;           // length in seconds: shorter is faster
+  ease?: EaseName;       // how it speeds up and slows down
+  amt?: number;          // strength, 1 = as designed
+  dir?: string;          // direction, for transitions that offer one
+  color?: string;        // colour, for transitions that use one
+  soft?: number;         // edge softness 0..1, for transitions with an edge
+}
 
 export interface Clip {
   id: string;
@@ -115,6 +126,7 @@ export interface Project {
   clips: Record<string, Clip>;
   media: Record<string, MediaRef>;
   markers: number[];
+  aspectLocked?: boolean;    // the canvas shape was chosen, so the first import doesn't change it
 }
 
 export const BLENDS: { id: Blend; name: string }[] = [

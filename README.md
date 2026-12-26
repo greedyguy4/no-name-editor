@@ -11,6 +11,20 @@ Built with Tauri 2 (Rust shell) and a TypeScript web UI. One code base for Windo
 Open http://127.0.0.1:1420/ in Chrome or Edge. Everything works there except saving straight to disk, which
 falls back to a download.
 
+## Your edits
+
+The app opens on a start screen: name a new edit and pick its shape, or open one you already have. Edits are saved
+as you work, and each can be renamed, duplicated, deleted or saved out as a project file.
+
+## Transitions and animation
+
+- 66 transitions in ten groups. Click the square between two clips on the timeline, or use the Motion tab.
+- Every transition and in / out animation has its own length, speed curve and, where it applies, strength,
+  direction, colour and edge softness. "Use on every cut" copies a transition and its settings along the track.
+- Animated text has an effect speed and a start delay. Animated effects and overlays have a speed slider.
+
+To add a transition, add an entry with a small shader to `src/render/transitions.ts`; it appears in the lists by itself.
+
 ## Quality enhancer
 
 Open the **Quality** tab in the library (or the **Quality enhancer** section of the clip panel), select a video or photo
@@ -224,8 +238,9 @@ so on Windows and Android the preview works the way After Effects and Premiere d
 
 ## Known limits
 
-- Imported media is referenced, not copied. After reopening a project (or after the browser autosave restores one)
-  use Relink media to point it at the files again.
+- A copy of each imported file is kept in the app's own storage so edits reopen complete. That takes disk space; it
+  can be switched off on the start screen. Files too large to keep (4 GB, 2 GB on Linux), and project files opened on
+  another device, need Relink media.
 - No reverse playback, masks, track mattes or curves yet. No HDR handling.
 - Captions come from a script or SRT file you provide; there is no speech recognition.
 - Video decoding and encoding use the system WebView's WebCodecs. Windows 10/11 and Android 10 or newer with an

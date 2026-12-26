@@ -2,7 +2,8 @@ import { h, icon, btn, contextMenu, toast, fmtTime, fmtTC } from './dom';
 import { store } from '../core/store';
 import type { Clip, Track } from '../core/types';
 import { clipEnd, srcTimeAt } from '../core/clipmath';
-import { GEN_BY_ID, LOOK_BY_ID } from '../core/catalog';
+import { GEN_BY_ID, LOOK_BY_ID, TRANSITION_BY_ID } from '../core/catalog';
+import { clipBefore } from '../render/layers';
 import { mediaRT, thumbAt, ensurePeaks, PEAKS_PER_SEC } from '../media/media';
 import { DND, type Payload } from './library';
 import { detectBeats } from '../media/beats';
@@ -283,7 +284,7 @@ export class Timeline {
     const z = this.z; const w = Math.max(3, c.dur * z);
     const rt = c.media ? mediaRT.get(c.media) : undefined;
     const sig = [c.kind, c.name, Math.round(w), c.media, c.src.toFixed(3), c.p.spd ?? 1, JSON.stringify(c.kf.spd ?? ''), c.mute ? 1 : 0, rt?.thumbs ? rt.thumbs.frames.length : 0, rt?.peaks ? 1 : 0, rt ? 1 : 0,
-      c.trans ? c.trans.type + c.trans.dur : '', c.animIn ? c.animIn.dur : '', c.animOut ? c.animOut.dur : '', c.blend, c.look ?? '', c.gen?.id ?? '', c.fx.length, store.settings.mode].join('|');
+      c.trans ? c.trans.type + c.trans.dur : '', c.kind !== 'audio' && clipBefore(store.project, c) ? 'cut' : '', c.animIn ? c.animIn.dur : '', c.animOut ? c.animOut.dur : '', c.blend, c.look ?? '', c.gen?.id ?? '', c.fx.length, store.settings.mode].join('|');
     if (!ce) {
       const el = h('div', { class: 'clip', dataset: { id: c.id } });
       el.addEventListener('pointerdown', e => this.clipDown(e, c.id));
@@ -304,7 +305,7 @@ export class Timeline {
     const kids: Node[] = [];
     if ((c.kind === 'video' || c.kind === 'image') && rt?.thumbs) kids.push(this.thumbCanvas(c, w, H));
     else if (c.kind === 'audio' && rt) { if (!rt.peaks) void ensurePeaks(c.media!); kids.push(this.waveCanvas(c, w, H)); }
-    if (c.trans) kids.push(h('div', { class: 'trans', style: { width: c.trans.dur * this.z + 'px', left: -c.trans.dur * this.z + 'px' }, title: 'Transition: ' + c.trans.type }, icon('motion', 12)));
+    if (c.trans) kids.push(h('div', { class: 'trans', style: { width: c.trans.dur * this.z + 'px', left: -c.trans.dur * this.z + 'px' }, title: 'Transition: ' + (TRANSITION_BY_ID[c.trans.type]?.name ?? c.trans.type) }));
     if (c.animIn) kids.push(h('div', { class: 'anim-in', style: { width: Math.min(c.dur, c.animIn.dur) * this.z + 'px' } }));
     if (c.animOut) kids.push(h('div', { class: 'anim-out', style: { width: Math.min(c.dur, c.animOut.dur) * this.z + 'px' } }));
     const spd = c.kf.spd ? 0 : (c.p.spd ?? 1);
@@ -316,6 +317,12 @@ export class Timeline {
     if (c.blend !== 'normal') badges.push(c.blend);
     kids.push(h('div', { class: 'cl-label' }, icon(kindIcon[c.kind] ?? 'layers', 12), h('span', { class: 'nm' }, c.name), badges.length ? h('span', { class: 'badges' }, badges.join(', ')) : null));
     kids.push(h('div', { class: 'edge l' }), h('div', { class: 'edge r' }));
+    // the small square between two clips, for choosing the transition of that cut
+    if (c.kind !== 'audio' && w >= 24 && clipBefore(store.project, c)) kids.push(h('button', {
+      type: 'button', class: 'cut' + (c.trans ? ' on' : ''), title: c.trans ? 'Change the transition' : 'Add a transition here',
+      onpointerdown: (e: PointerEvent) => e.stopPropagation(),
+      onclick: (e: Event) => { e.stopPropagation(); store.select([c.id]); window.dispatchEvent(new CustomEvent('nne:pick-transition')); },
+    }, icon('motion', 11)));
     el.replaceChildren(...kids);
     ce.keys = null;
     (el.querySelector('.edge.l') as HTMLElement).addEventListener('pointerdown', e => this.edgeDown(e, c.id, 'l'));

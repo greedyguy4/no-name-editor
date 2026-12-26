@@ -18,14 +18,12 @@ export interface Settings {
   snap: boolean;
   previewRes: number;      // 0 = auto, else max long edge in px
   loop: boolean;
-  aspectTouched: boolean;
 }
 
 const SETTINGS_KEY = 'nne.settings.v1';
-const AUTOSAVE_KEY = 'nne.autosave.v1';
 
 function loadSettings(): Settings {
-  const d: Settings = { mode: 'simple', zoom: 90, ripple: true, snap: true, previewRes: 0, loop: false, aspectTouched: false };
+  const d: Settings = { mode: 'simple', zoom: 90, ripple: true, snap: true, previewRes: 0, loop: false };
   try { Object.assign(d, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch { /* ignore */ }
   return d;
 }
@@ -50,7 +48,6 @@ export class Store {
   private lastKey = '';
   private lastAt = 0;
   private listeners = new Set<(c: Change) => void>();
-  private saveTimer = 0;
 
   on(fn: (c: Change) => void): () => void { this.listeners.add(fn); return () => this.listeners.delete(fn); }
   emit(c: Change) { for (const l of this.listeners) l(c); }
@@ -66,7 +63,6 @@ export class Store {
     this.lastKey = key ?? ''; this.lastAt = now;
     fn(this.project);
     this.emit('project');
-    this.autosaveSoon();
   }
   get canUndo() { return this.hist.length > 0; }
   get canRedo() { return this.fut.length > 0; }
@@ -82,7 +78,7 @@ export class Store {
   }
   private afterJump() {
     this.sel = this.sel.filter(id => this.project.clips[id]);
-    this.emit('selection'); this.emit('project'); this.autosaveSoon();
+    this.emit('selection'); this.emit('project');
   }
 
   // ------------------------------------------------------------- persistence
@@ -93,23 +89,8 @@ export class Store {
     this.project = p; this.hist = []; this.fut = []; this.sel = []; this.time = 0;
     this.emit('selection'); this.emit('project'); this.emit('time'); this.emit('media');
   }
-  reset() { this.project = newProject(); this.hist = []; this.fut = []; this.sel = []; this.time = 0; this.settings.aspectTouched = false;
+  reset() { this.project = newProject(); this.hist = []; this.fut = []; this.sel = []; this.time = 0;
     this.emit('selection'); this.emit('project'); this.emit('time'); this.emit('media'); }
-  private autosaveSoon() {
-    clearTimeout(this.saveTimer);
-    this.saveTimer = window.setTimeout(() => {
-      try { localStorage.setItem(AUTOSAVE_KEY, this.serialize()); } catch { /* quota / private mode */ }
-    }, 700);
-  }
-  loadAutosave(): boolean {
-    try {
-      const s = localStorage.getItem(AUTOSAVE_KEY);
-      if (!s) return false;
-      const p = JSON.parse(s) as Project;
-      if (!p || Object.keys(p.clips).length === 0) return false;
-      this.load(s); return true;
-    } catch { return false; }
-  }
   saveSettings() { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(this.settings)); } catch { /* ignore */ } }
   set<K extends keyof Settings>(k: K, v: Settings[K]) { this.settings[k] = v; this.saveSettings(); this.emit('ui'); }
 
@@ -190,7 +171,7 @@ export class Store {
   /** Pick a sensible project aspect from the first piece of footage. */
   private autoAspect(m: MediaRef) {
     const p = this.project;
-    if (this.settings.aspectTouched || Object.keys(p.clips).length > 0 || !m.w || !m.h) return;
+    if (p.aspectLocked || Object.keys(p.clips).length > 0 || !m.w || !m.h) return;
     const r = m.w / m.h;
     const pick = r < 0.7 ? ASPECTS[0] : r < 0.95 ? ASPECTS[3] : r < 1.1 ? ASPECTS[2] : ASPECTS[1];
     p.w = pick.w; p.h = pick.h;
@@ -629,7 +610,7 @@ export class Store {
   }
   removeMarker(t: number) { this.commit(p => { p.markers = p.markers.filter(m => Math.abs(m - t) > 1e-3); }); }
 
-  setAspect(w: number, h: number) { this.settings.aspectTouched = true; this.saveSettings(); this.commit(p => { p.w = w; p.h = h; }); }
+  setAspect(w: number, h: number) { this.commit(p => { p.w = w; p.h = h; p.aspectLocked = true; }); }
 
   /** Fit / Fill / Stretch a video or image to the canvas. Stretch = non-uniform scale to exactly fill. */
   fitClip(id: string, mode: 'fit' | 'fill' | 'stretch') {

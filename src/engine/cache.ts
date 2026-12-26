@@ -21,6 +21,7 @@ import { RenderWorker, WorkerDead, type RenderResult } from './renderclient';
 import { openSegSink, dirHandle, removeFile, removeAllFiles } from './segsink';
 import { isAndroid } from './perf';
 import { isWebKitGTK } from '../render/glcanvas';
+import { clipBefore } from '../render/layers';
 import type { Project } from '../core/types';
 
 export const SEG = 4;                 // seconds of timeline per segment
@@ -28,7 +29,7 @@ const LONG = 720;                     // long side of the rendered preview in pi
 const MAX_SEGS = 400;                 // keep at most this many segments on disk
 const WHOLE_UP_TO = 120;              // projects up to this many segments are rendered completely
 const AHEAD_S = 240, BEHIND_S = 30;   // otherwise: this much around the playhead
-const RENDER_VERSION = 2;             // bump when the renderer changes in a way that changes pictures
+const RENDER_VERSION = 3;             // bump when the renderer changes in a way that changes pictures
 
 export interface Seg { i: number; key: string; url: string; t0: number; dur: number; w: number; h: number; used: number; name: string | null; bytes: number }
 
@@ -49,8 +50,11 @@ export function cacheFormat(p: Project) {
   return { fps, res };
 }
 
+/** Clips that can affect the pictures or sound between a and b. A transition starts before its clip and depends on the one before. */
 function clipsAround(p: Project, a: number, b: number) {
-  return Object.values(p.clips).filter(c => c.start < b && clipEnd(c) > a);
+  const near = Object.values(p.clips).filter(c => c.start - (c.trans?.dur ?? 0) < b && clipEnd(c) > a);
+  for (const c of [...near]) { const before = c.trans && clipBefore(p, c); if (before && !near.includes(before)) near.push(before); }
+  return near;
 }
 
 /** Everything that changes what segment `i` looks or sounds like. */

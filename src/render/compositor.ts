@@ -1,4 +1,5 @@
 import { VERT_LAYER, VERT_FULL, FRAG_LAYER, FRAG_FAST, FRAG_COPY, FRAG_ENH_DEN, FRAG_ENH_UP, FRAG_ENH_DOWN, FRAG_ENH_GAUSS, FRAG_ENH_FIN, genSource } from './shaders';
+import { SHADER_BY_ID, transitionSource } from './transitions';
 
 export type UVal = number | number[];
 
@@ -6,8 +7,18 @@ export type UVal = number | number[];
 /** Quality enhancer settings for one layer: the values of ENHANCE in the catalog by key, plus the clip-local time of this frame. */
 export interface EnhParams { v: Record<string, number>; t: number; dt: number }
 
+/** Two pictures mixed by a transition shader (see render/transitions.ts). */
+export interface TransitionSpec {
+  id: string;
+  p: number;                           // eased progress: 0 = the clip leaving, 1 = the clip arriving
+  amt: number; soft: number;
+  dir: [number, number];
+  color: [number, number, number];
+  from: GPULayer[]; to: GPULayer[];
+}
+
 export interface GPULayer {
-  kind: 'tex' | 'gen' | 'adjust';
+  kind: 'tex' | 'gen' | 'adjust' | 'transition';
   key: string;                         // texture cache key ('tex' layers)
   src?: TexImageSource | null;         // provided when the texture needs (re)uploading
   w: number; h: number;                // source pixel size
@@ -20,7 +31,18 @@ export interface GPULayer {
   gen?: { id: string; p: number[]; c1: number[]; c2: number[]; seed: number; time: number };
   u: Record<string, UVal>;             // uber-shader uniforms
   enh?: EnhParams;                     // run the enhancer on the source before drawing ('tex' layers only)
+  trans?: TransitionSpec;              // 'transition' layers only
 }
+
+/** Effect-shader settings that change nothing. Every uniform is listed because values stay set between draws. */
+export const plainUniforms = (): Record<string, UVal> => ({
+  uTime: 0, uOpacity: 1, uLod: 0, uCrop: [0, 0, 0, 0], uCorner: 0, uFeather: 0,
+  uExp: 0, uCon: 0, uSat: 0, uVib: 0, uTmp: 0, uTnt: 0, uHi: 0, uSh: 0, uHue: 0, uFade: 0,
+  uLift: [0, 0, 0, 0], uGamma: [0, 0, 0, 0], uGain: [0, 0, 0, 0], uVig: 0, uVigS: 0.5, uGrain: 0, uSharp: 0,
+  uBlur: 0, uGlow: 0, uGlowT: 0.5, uSplit: 0, uSplitAng: 0, uGlitch: 0, uGlitchSpd: 1, uVhs: 0, uVhsSpd: 1,
+  uPixel: 0, uMirror: 0, uWave: 0, uWaveF: 8, uWaveS: 2, uInvert: 0, uChroma: 0, uKey: [0, 1, 0], uKeyP: [0.3, 0.1, 0.5],
+  uWipe: -1, uWipeDir: [1, 0], uIris: -1, uFlashT: 0, uLutMix: 0,
+});
 
 interface Prog { p: WebGLProgram; loc: Map<string, WebGLUniformLocation>; ty: Map<string, number> }
 interface Target { tex: WebGLTexture; fbo: WebGLFramebuffer; w: number; h: number }
@@ -63,6 +85,9 @@ export class Compositor {
   forceFull = false;
   private gens = new Map<string, Prog | null>();
   private acc!: Target; private back!: Target; private genT!: Target;
+  private dest!: Target;                                    // the picture being drawn into right now
+  private transP = new Map<string, Prog | null>();
+  private transT: { a: Target; b: Target; mix: Target } | null = null;   // made the first time a transition is drawn
   private tex = new Map<string, TexEntry>();
   private luts = new Map<string, WebGLTexture>();
   private dummy2d: WebGLTexture; private dummy3d: WebGLTexture;
@@ -163,11 +188,16 @@ export class Compositor {
     if (w === this.W && h === this.H && this.acc) return;
     this.W = w; this.H = h;
     this.canvas.width = w; this.canvas.height = h;
-    this.freeTarget(this.acc); this.freeTarget(this.back); this.freeTarget(this.genT);
+    this.freeTarget(this.acc); this.freeTarget(this.back); this.freeTarget(this.genT); this.dropTransTargets();
     const f = this.wantFloat && this.floatOK;
-    this.acc = this.target(w, h, f);
+    this.acc = this.dest = this.target(w, h, f);
     this.back = this.target(w, h, f);
     this.genT = this.target(w, h, false);
+  }
+
+  private dropTransTargets() {
+    const t = this.transT; if (!t) return;
+    this.freeTarget(t.a); this.freeTarget(t.b); this.freeTarget(t.mix); this.transT = null;
   }
 
   private setU(pr: Prog, name: string, v: UVal) {
@@ -397,10 +427,10 @@ export class Compositor {
     gl.viewport(0, 0, this.W, this.H);
     gl.disable(gl.BLEND);
     gl.useProgram(this.copy.p);
-    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.acc.tex);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, this.dest.tex);
     this.setU(this.copy, 'uTex', 0); this.setU(this.copy, 'uDither', 0);
     this.drawQuad();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.acc.fbo);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.dest.fbo);
   }
 
   private genProgram(id: string): Prog | null {
@@ -423,14 +453,68 @@ export class Compositor {
     this.setU(pr, 'uRes', [this.W, this.H]); this.setU(pr, 'uTime', g.time);
     this.setU(pr, 'uP', g.p); this.setU(pr, 'uC1', g.c1); this.setU(pr, 'uC2', g.c2); this.setU(pr, 'uSeed', g.seed);
     this.drawQuad();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.acc.fbo);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.dest.fbo);
     return this.genT.tex;
   }
 
-  private drawLayer(L: GPULayer) {
+  private transProgram(id: string): Prog | null {
+    if (this.transP.has(id)) return this.transP.get(id)!;
+    let pr: Prog | null = null;
+    const def = SHADER_BY_ID[id];
+    if (def) { try { pr = this.program(VERT_FULL, transitionSource(def)); } catch (e) { console.error('transition', id, e); } }
+    this.transP.set(id, pr);
+    return pr;
+  }
+
+  /** Draw `layers` on their own, over nothing, so a transition can treat them as one picture. */
+  private drawAlone(t: Target, layers: GPULayer[]) {
+    const gl = this.gl; const before = this.dest;
+    this.dest = t;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo);
+    gl.viewport(0, 0, this.W, this.H);
+    gl.disable(gl.BLEND);
+    gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    for (const L of layers) { const one = { ...L, blendMode: 0 }; this.drawLayer(this.draft ? lighten(one) : one); }
+    this.dest = before;
+  }
+
+  private drawTransition(L: GPULayer) {
+    const T = L.trans; if (!T) return;
     const gl = this.gl;
-    const needsBack = L.kind === 'adjust' || L.blendMode >= 10;
-    if (needsBack) this.snapshotAcc();
+    if (!this.transT) {
+      const f = this.wantFloat && this.floatOK;
+      this.transT = { a: this.target(this.W, this.H, f), b: this.target(this.W, this.H, f), mix: this.target(this.W, this.H, f) };
+    }
+    const { a, b, mix } = this.transT;
+    this.drawAlone(a, T.from);
+    this.drawAlone(b, T.to);
+
+    const pr = this.transProgram(T.id);
+    // the fixed-function blend modes can take the result directly; the others need it as a picture first
+    const direct = !!pr && L.blendMode < 10;
+    let result = (T.p < 0.5 ? a : b).tex;                  // only used if the shader could not be built
+    if (pr) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, (direct ? this.dest : mix).fbo);
+      gl.viewport(0, 0, this.W, this.H);
+      this.setBlend(direct ? L.blendMode : 0);
+      if (!direct) gl.disable(gl.BLEND);
+      gl.useProgram(pr.p);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, a.tex);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, b.tex);
+      this.setU(pr, 'uA', 0); this.setU(pr, 'uB', 1);
+      this.setU(pr, 'res', [this.W, this.H]); this.setU(pr, 'dir', T.dir); this.setU(pr, 'col', T.color);
+      this.setU(pr, 'p', T.p); this.setU(pr, 'amt', T.amt); this.setU(pr, 'soft', T.soft);
+      this.setU(pr, 'N', this.draft ? 7 : 16);              // samples for the blurred ones
+      this.drawQuad();
+      result = mix.tex;
+    }
+    if (!direct) this.drawUber(L, result, this.W, this.H, 1);
+  }
+
+  private drawLayer(L: GPULayer) {
+    if (L.kind === 'transition') { this.drawTransition(L); return; }
+    const gl = this.gl;
+    if (L.kind === 'adjust' || L.blendMode >= 10) this.snapshotAcc();
 
     let srcTex: WebGLTexture | null = null;
     let tw = L.w, th = L.h, flip = 0;
@@ -442,9 +526,22 @@ export class Compositor {
     }
     if (!srcTex) return;
 
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.acc.fbo);
+    if (!this.forceFull && L.kind !== 'adjust' && isPlain(L)) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.dest.fbo);
+      gl.viewport(0, 0, this.W, this.H);
+      this.drawFast(L, srcTex, tw, th);
+      return;
+    }
+    this.drawUber(L, srcTex, tw, th, flip);
+  }
+
+  /** Draw with the full effects shader. For 'adjust' and shader blend modes the backdrop must already be snapshotted. */
+  private drawUber(L: GPULayer, srcTex: WebGLTexture, tw: number, th: number, flip: number) {
+    const gl = this.gl;
+    const needsBack = L.kind === 'adjust' || L.blendMode >= 10;
+    if (L.kind === 'transition' && needsBack) this.snapshotAcc();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.dest.fbo);
     gl.viewport(0, 0, this.W, this.H);
-    if (!this.forceFull && L.kind !== 'adjust' && isPlain(L)) { this.drawFast(L, srcTex, tw, th); return; }
     const pr = this.uber;
     gl.useProgram(pr.p);
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, srcTex);
@@ -484,6 +581,7 @@ export class Compositor {
     const gl = this.gl;
     this.frame++; this.pw = projW; this.ph = projH;
     gl.bindVertexArray(this.vao);
+    this.dest = this.acc;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.acc.fbo);
     gl.viewport(0, 0, this.W, this.H);
     gl.disable(gl.BLEND);
@@ -506,7 +604,7 @@ export class Compositor {
     for (const e of this.tex.values()) gl.deleteTexture(e.t);
     for (const t of this.luts.values()) gl.deleteTexture(t);
     this.tex.clear(); this.luts.clear();
-    this.freeTarget(this.acc); this.freeTarget(this.back); this.freeTarget(this.genT);
+    this.freeTarget(this.acc); this.freeTarget(this.back); this.freeTarget(this.genT); this.dropTransTargets();
     for (const k of [...this.enhS.keys()]) this.dropEnh(k);
     for (const t of this.enhT.values()) this.freeTarget(t);
     this.enhT.clear();

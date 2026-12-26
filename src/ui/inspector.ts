@@ -1,14 +1,16 @@
 import { h, icon, btn, toast, colorHex6 } from './dom';
 import { store } from '../core/store';
-import type { Clip, Blend, TextSpec, ShapeSpec, Ease } from '../core/types';
+import type { Clip, Blend, TextSpec, ShapeSpec, Ease, AnimSpec, EaseName } from '../core/types';
 import { BLENDS } from '../core/types';
 import {
   type PDef, TRANSFORM, CROP, SPEED, VOLUME, COLOR_BASIC, COLOR_FINISH, WHEELS, LOOK_MIX, LUT_MIX, LOOKS, FX_DEFS, FX_BY_ID, ENHANCE, ENHANCE_PRESETS,
-  ANIMS, TRANSITIONS, GEN_BY_ID, FONTS, fontLabel, TEXT_STYLES, pdefOf,
+  ANIMS, ANIM_BY_ID, TRANSITIONS, TRANSITION_BY_ID, EASINGS, type AnimDef, type TransMeta, GEN_BY_ID, FONTS, fontLabel, TEXT_STYLES, pdefOf,
 } from '../core/catalog';
+import { TRANSITION_GROUPS, DIR_NAMES, type TransDir } from '../render/transitions';
+import { setAnim, baseDur, showAnim, playAnim, transitionEverywhere, type AnimSlot } from './anim';
 import { valueAt, hasKeys, clipEnd } from '../core/clipmath';
-import { EASE_PRESETS, applyEase } from '../core/ease';
-import { clipBox } from '../render/layers';
+import { EASE_PRESETS, applyEase, clamp } from '../core/ease';
+import { clipBox, clipBefore } from '../render/layers';
 import { mediaRT, importFiles } from '../media/media';
 import { openCanvas } from './dialogs';
 import { lookThumb } from './thumbs';
@@ -48,7 +50,7 @@ export class Inspector {
 
   private signature(): string {
     const c = store.primary; if (!c) return 'none:' + store.sel.length;
-    return [store.sel.join(), c.kind, store.settings.mode, c.blend, c.look ?? '', c.lut ?? '', c.animIn?.type, c.animOut?.type, c.trans?.type,
+    return [store.sel.join(), c.kind, store.settings.mode, c.blend, c.look ?? '', c.lut ?? '', c.animIn?.type, c.animOut?.type, c.trans?.type, c.trans ? !!clipBefore(store.project, c) : '',
       c.fx.map(f => f.id + (f.on ? '1' : '0')).join(), isAnalysing(c.id) ? 'busy' : '', c.text?.mode, c.shape?.type, c.gen?.id, c.mute ? 1 : 0, c.text?.color2 ? 1 : 0, c.shape?.fill2 ? 1 : 0, !!c.text?.bg].join('|');
   }
 
@@ -142,7 +144,7 @@ export class Inspector {
     const num = h('input', { type: 'text', class: 'num', inputMode: 'decimal' });
     const unit = d.unit ? h('span', { class: 'unit' }, d.unit) : null;
     const apply = (v: number) => {
-      v = Math.min(d.max * 4, Math.max(d.min * 4 - (d.min < 0 ? 0 : 0), v));
+      v = Math.min(d.max * 4, Math.max(d.min < 0 ? d.min * 4 : d.min, v));
       if (o.set) o.set(v); else store.setValue(id, d.k, v);
     };
     range.addEventListener('input', () => apply(+range.value));
@@ -413,22 +415,67 @@ export class Inspector {
 
   // ------------------------------------------------------------ animation
   private motionSection(c: Clip): Node[] {
-    const id = c.id;
-    const mk = (label: string, field: 'animIn' | 'animOut' | 'trans', list: { id: string; name: string }[], defDur: number, maxDur: (cc: Clip) => number) => {
-      const s = h('select', { class: 'pick', onchange: () => store.edit(id, cc => {
-        if (!s.value) cc[field] = undefined; else cc[field] = { type: s.value, dur: Math.min(cc[field]?.dur ?? defDur, maxDur(cc)) };
-      }) }, h('option', { value: '' }, 'None'), ...list.map(a => h('option', { value: a.id }, a.name)));
-      const dur = h('input', { type: 'range', class: 'rng short', min: 0.1, max: 2, step: 0.05, oninput: () => store.edit(id, cc => { const a = cc[field]; if (a) a.dur = Math.min(+dur.value, maxDur(cc)); }, `anim:${id}:${field}`) });
-      const lab = h('span', { class: 'dim sm num-s' });
-      gesture(dur);
-      this.reg(() => { const cc = store.clip(id); const a = cc?.[field]; s.value = a?.type ?? ''; dur.value = String(a?.dur ?? defDur); dur.disabled = !a; lab.textContent = a ? a.dur.toFixed(2) + ' s' : ''; });
-      return h('div', { class: 'srow anim' }, h('span', { class: 'lab' }, label), s, dur, lab);
-    };
     return [
-      mk('In', 'animIn', ANIMS, 0.5, cc => cc.dur), mk('Out', 'animOut', ANIMS, 0.5, cc => cc.dur),
-      mk('Transition', 'trans', TRANSITIONS, 0.5, cc => cc.dur),
-      h('div', { class: 'hint' }, 'A transition plays over the end of the previous clip on the same track. Use the keyframe buttons next to Position, Size and Rotation to animate.'),
+      ...this.animBlock(c, 'animIn', 'In'),
+      ...this.animBlock(c, 'animOut', 'Out'),
+      ...this.animBlock(c, 'trans', 'Transition'),
+      h('div', { class: 'hint' }, 'A transition plays over the end of the previous clip on the same track. To move a clip by hand, use the keyframe buttons next to Position, Size and Rotation.'),
     ];
+  }
+
+  private animBlock(c: Clip, slot: AnimSlot, title: string): Node[] {
+    const id = c.id; const spec = c[slot];
+    const option = (a: { id: string; name: string }) => h('option', { value: a.id }, a.name);
+    const options = slot === 'trans'
+      ? TRANSITION_GROUPS.map(g => h('optgroup', { label: g }, ...TRANSITIONS.filter(t => t.group === g).map(option)))
+      : ANIMS.map(option);
+    const pick = h('select', { class: 'pick', 'aria-label': title, onchange: () => {
+      store.edit(id, cc => setAnim(cc, slot, pick.value)); if (pick.value) playAnim(id, slot);
+    } }, h('option', { value: '' }, 'None'), ...options);
+    this.reg(() => { pick.value = store.clip(id)?.[slot]?.type ?? ''; });
+    const head = h('div', { class: 'srow compact anim-head' }, h('span', { class: 'lab' }, title), pick,
+      spec ? btn(null, { icon: 'play', class: 'mini ghost', title: 'Play it', onclick: () => playAnim(id, slot) }) : h('span'));
+    if (!spec) return [head];
+
+    const def: TransMeta | AnimDef | undefined = slot === 'trans' ? TRANSITION_BY_ID[spec.type] : ANIM_BY_ID[spec.type];
+    const tr = slot === 'trans' ? def as TransMeta | undefined : undefined;
+    const base = baseDur(slot, spec.type);
+    /** One change to this animation: a single undo step per control while dragging. */
+    const change = (key: string, fn: (a: AnimSpec, cc: Clip) => void) => {
+      store.edit(id, cc => { const a = cc[slot]; if (a) fn(a, cc); }, `anim:${id}:${slot}:${key}`);
+      showAnim(id, slot);
+    };
+    const current = () => store.clip(id)?.[slot];
+    const body: Node[] = [];
+    if (slot === 'trans' && !clipBefore(store.project, c)) body.push(h('div', { class: 'hint warn' }, 'There is no clip right before this one on its track. Move it up against the previous clip so there is something to change from.'));
+
+    const speeds: { id: string; name: string; k: number }[] = [{ id: 'slow', name: 'Slow', k: 2 }, { id: 'normal', name: 'Normal', k: 1 }, { id: 'fast', name: 'Fast', k: 0.6 }, { id: 'vfast', name: 'Very fast', k: 0.35 }];
+    const lengthOf = (k: number) => Math.round(base * k * 20) / 20;
+    body.push(this.chips(speeds, () => speeds.find(v => Math.abs((current()?.dur ?? 0) - lengthOf(v.k)) < 0.001)?.id,
+      v => { change('dur', a => { a.dur = lengthOf(speeds.find(x => x.id === v)!.k); }); playAnim(id, slot); }, 'speed-row'));
+    body.push(this.slider(id, { k: `anim.${slot}.dur`, label: 'Length', min: 0.1, max: 3, step: 0.05, def: base, unit: ' s' }, {
+      noKey: true, get: cc => cc[slot]?.dur ?? base, set: v => change('dur', (a, cc) => { a.dur = clamp(v, 0.05, slot === 'trans' ? 10 : cc.dur); }),
+    }));
+    body.push(this.select('Speed curve', [['', 'Default'], ...EASINGS.map(e => [e.id, e.name] as [string, string])],
+      () => { const e = current()?.ease; return typeof e === 'string' ? e : ''; },
+      v => { change('ease', a => { if (v) a.ease = v as EaseName; else delete a.ease; }); playAnim(id, slot); }));
+    if (def?.amt) body.push(this.slider(id, { k: `anim.${slot}.amt`, label: def.amt, min: 0, max: 2, step: 0.05, def: 1, disp: 100, unit: '%' }, {
+      noKey: true, get: cc => cc[slot]?.amt ?? 1, set: v => change('amt', a => { a.amt = clamp(v, 0, 3); }),
+    }));
+    const dirs = tr?.dirs;
+    if (dirs) body.push(this.select('Direction', dirs.map(d => [d, DIR_NAMES[d]] as [string, string]),
+      () => { const d = current()?.dir as TransDir; return dirs.includes(d) ? d : dirs[0]; },
+      v => { change('dir', a => { a.dir = v; }); playAnim(id, slot); }));
+    if (tr?.color) body.push(this.color('Colour', () => current()?.color ?? tr.color!, v => change('color', a => { a.color = v; })));
+    if (tr && tr.soft !== undefined) body.push(this.slider(id, { k: `anim.${slot}.soft`, label: 'Soft edge', min: 0, max: 1, step: 0.01, def: tr.soft, disp: 100, unit: '%' }, {
+      noKey: true, get: cc => cc[slot]?.soft ?? tr.soft!, set: v => change('soft', a => { a.soft = clamp(v, 0, 1); }),
+    }));
+    const row: Node[] = [btn('Reset', { class: 'mini', title: 'Back to how it was designed', onclick: () => store.edit(id, cc => { const a = cc[slot]; if (a) cc[slot] = { type: a.type, dur: base }; }) })];
+    if (slot === 'trans') row.push(btn('Use on every cut', { class: 'mini', title: 'Put this transition, with these settings, on every cut of this track', onclick: () => {
+      const n = transitionEverywhere(id); toast(n === 1 ? 'Set on 1 cut' : `Set on ${n} cuts`, 'ok', 1600);
+    } }));
+    body.push(h('div', { class: 'btn-row' }, ...row));
+    return [head, h('div', { class: 'anim-body' }, ...body)];
   }
 
   // ------------------------------------------------------------ audio
@@ -533,6 +580,12 @@ export class Inspector {
     if (c.text?.bg) { out.push(num('Padding', 'bgPad', 0, 100, 1), num('Corner', 'bgRadius', 0, 100, 1)); }
     out.push(this.select('Animation', [['static', 'None'], ['type', 'Typewriter'], ['words', 'Word highlight (karaoke)'], ['pop', 'Pop-in words']], () => store.clip(id)?.text?.mode ?? 'static', v => T('mode', v as TextSpec['mode'])));
     if (c.text?.mode === 'words') out.push(this.color('Highlight', () => store.clip(id)?.text?.hl ?? '#ffe14a', v => T('hl', v, `th:${id}`)));
+    if (c.text && c.text.mode !== 'static') {
+      const speeds = [{ id: '0.5', name: 'Slow' }, { id: '1', name: 'Normal' }, { id: '2', name: 'Fast' }, { id: '3', name: 'Very fast' }];
+      out.push(this.chips(speeds, () => String(store.clip(id)?.text?.speed ?? 1), v => T('speed', +v), 'speed-row'));
+      out.push(this.slider(id, { k: 'txt.speed', label: 'Effect speed', min: 0.1, max: 6, step: 0.05, def: 1, unit: '\u00d7' }, { noKey: true, get: cc => cc.text?.speed ?? 1, set: v => T('speed', v, `t:${id}:speed`) }));
+      out.push(this.slider(id, { k: 'txt.delay', label: 'Start after', min: 0, max: 10, step: 0.05, def: 0, unit: ' s' }, { noKey: true, get: cc => cc.text?.delay ?? 0, set: v => T('delay', v, `t:${id}:delay`) }));
+    }
     out.push(num('Letter spacing', 'spacing', -10, 60, 0.5), num('Line height', 'lineH', 0.7, 2.5, 0.01), num('Wrap width', 'maxW', 0.2, 1, 0.01, 100));
     return out;
   }

@@ -311,7 +311,7 @@ uniform vec4 uCrop; uniform float uCorner; uniform float uFeather;
 uniform float uExp, uCon, uSat, uVib, uTmp, uTnt, uHi, uSh, uHue, uFade;
 uniform vec4 uLift, uGamma, uGain;
 uniform float uVig, uVigS, uGrain, uSharp;
-uniform float uBlur, uGlow, uGlowT, uSplit, uSplitAng, uGlitch, uGlitchSpd, uVhs, uPixel, uMirror, uWave, uWaveF, uWaveS, uInvert;
+uniform float uBlur, uGlow, uGlowT, uSplit, uSplitAng, uGlitch, uGlitchSpd, uVhs, uVhsSpd, uPixel, uMirror, uWave, uWaveF, uWaveS, uInvert;
 uniform float uChroma; uniform vec3 uKey; uniform vec3 uKeyP;
 uniform float uWipe; uniform vec2 uWipeDir; uniform float uIris; uniform float uFlashT;
 
@@ -360,10 +360,11 @@ void main(){
   }
   if (uPixel > 1.0){ vec2 g = uTexSize/uPixel; uv = (floor(uv*g)+0.5)/g; }
   if (uVhs > 0.0){
-    float st = floor(uTime*30.0);
+    float tv = uTime*uVhsSpd;
+    float st = floor(tv*30.0);
     float j = h11(floor(uv.y*240.0)+st) - 0.5;
-    uv.x += j*0.012*uVhs*step(0.72, h11(floor(uv.y*30.0 + uTime*3.0)));
-    uv.x += sin(uv.y*4.0 + uTime*2.0)*0.002*uVhs;
+    uv.x += j*0.012*uVhs*step(0.72, h11(floor(uv.y*30.0 + tv*3.0)));
+    uv.x += sin(uv.y*4.0 + tv*2.0)*0.002*uVhs;
   }
   if (uGlitch > 0.0){
     float stp = floor(uTime*uGlitchSpd*10.0);

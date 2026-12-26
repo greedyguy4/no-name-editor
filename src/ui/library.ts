@@ -7,6 +7,9 @@ import { mediaRT, importFiles, thumbAt, isOffline } from '../media/media';
 import { SOUNDS, ensureSound } from '../media/synth';
 import { openCaptions } from './dialogs';
 import { hasLookSource, lookThumb } from './thumbs';
+import { TRANSITION_GROUPS } from '../render/transitions';
+import { setAnim, playAnim, clipAtNearestCut, type AnimSlot } from './anim';
+import { clipBefore } from '../render/layers';
 
 export type Payload =
   | { t: 'media'; id: string } | { t: 'gen'; id: string } | { t: 'text'; id: string } | { t: 'shape'; id: string }
@@ -33,6 +36,10 @@ export class Library {
   private tabBtns = new Map<string, HTMLElement>();
   private fileInput: HTMLInputElement;
   private audioCtx: AudioContext | null = null;
+  private motionKind: 'trans' | 'in' | 'out' = 'trans';
+  private motionGroup = 'All';
+  private motionQuery = '';
+  private motionRows: { el: HTMLElement; id: string }[] = [];
 
   constructor() {
     this.fileInput = h('input', { type: 'file', multiple: true, accept: 'video/*,audio/*,image/*,.cube,.mkv,.mov', style: 'display:none', onchange: () => this.pickFiles() });
@@ -47,6 +54,7 @@ export class Library {
       if ((c === 'media' || c === 'project') && this.tab === 'media') this.renderMedia();
       else if (c === 'media' && this.tab === 'looks') this.renderLooks();
       else if ((c === 'selection' || c === 'project') && this.tab === 'quality') this.renderQuality();
+      else if ((c === 'selection' || c === 'project') && this.tab === 'motion') this.markMotion();
     });
     onEnhanceBusy(() => { if (this.tab === 'quality') this.renderQuality(); });
     this.el.addEventListener('dragover', e => { if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); this.el.classList.add('drop'); } });
@@ -262,27 +270,72 @@ export class Library {
 
   // ----------------------------------------------------------------- Motion
   private renderMotion() {
-    const section = (title: string, slot: 'in' | 'out' | 'trans', list: typeof ANIMS, hint: string) => [
-      h('div', { class: 'group' }, title), h('div', { class: 'hint' }, hint),
-      h('div', { class: 'list tight cols2' }, ...list.map(a => {
-        const row = h('button', { class: 'row', type: 'button', title: a.name, onclick: () => this.applyAnim(slot, a.id) }, h('span', { class: 'rname' }, a.name));
-        draggable(row, { t: 'anim', id: a.id, slot }); return row;
-      }))];
-    this.body.replaceChildren(
-      this.head('Motion'),
-      ...section('Transitions', 'trans', TRANSITIONS, 'Plays over the end of the previous clip. Select the clip that comes after the cut.'),
-      ...section('In animations', 'in', ANIMS, 'How the selected clip appears.'),
-      ...section('Out animations', 'out', ANIMS, 'How the selected clip leaves.'));
+    const kinds = [['trans', 'Transitions'], ['in', 'In'], ['out', 'Out']] as const;
+    const switcher = h('div', { class: 'chips speed-row motion-kind' }, ...kinds.map(([id, name]) =>
+      h('button', { class: 'chip' + (this.motionKind === id ? ' on' : ''), type: 'button', onclick: () => { this.motionKind = id; this.setTab('motion'); } }, name)));
+    const list = h('div', { class: 'motion-list' });
+    const frag: Node[] = [this.head('Motion'), switcher];
+    this.motionRows = [];
+    const slot = this.motionKind;
+    const row = (a: { id: string; name: string }) => {
+      const el = h('button', { class: 'row', type: 'button', title: a.name, onclick: () => this.applyAnim(slot, a.id) }, h('span', { class: 'rname' }, a.name));
+      draggable(el, { t: 'anim', id: a.id, slot }); this.motionRows.push({ el, id: a.id }); return el;
+    };
+    if (slot === 'trans') {
+      const fill = () => {
+        this.motionRows = [];
+        const q = this.motionQuery.trim().toLowerCase();
+        const groups = q || this.motionGroup === 'All' ? TRANSITION_GROUPS : [this.motionGroup];
+        const parts: Node[] = [];
+        for (const g of groups) {
+          const found = TRANSITIONS.filter(t => t.group === g && (!q || t.name.toLowerCase().includes(q) || g.toLowerCase() === q));
+          if (found.length) parts.push(h('div', { class: 'group' }, g), h('div', { class: 'list tight cols2' }, ...found.map(row)));
+        }
+        list.replaceChildren(...(parts.length ? parts : [h('div', { class: 'hint' }, 'No transition has that name.')]));
+        this.markMotion();
+      };
+      const search = h('input', { type: 'search', class: 'motion-search', placeholder: `Search ${TRANSITIONS.length} transitions`, value: this.motionQuery,
+        oninput: () => { this.motionQuery = search.value; fill(); }, onkeydown: (e: KeyboardEvent) => e.stopPropagation() });
+      const cats = h('div', { class: 'chips motion-cats' }, ...['All', ...TRANSITION_GROUPS].map(g =>
+        h('button', { class: 'chip' + (this.motionGroup === g ? ' on' : ''), type: 'button', onclick: () => {
+          this.motionGroup = g; this.motionQuery = ''; search.value = '';
+          [...cats.children].forEach(e => e.classList.toggle('on', e.textContent === g)); fill();
+        } }, g)));
+      frag.push(search, cats, h('div', { class: 'hint' }, 'Goes between a clip and the one before it. Select the clip after the cut, or the nearest cut to the playhead is used. Speed, direction and colour are under Animation in the clip settings.'), list);
+      this.body.replaceChildren(...frag);
+      fill();
+    } else {
+      list.append(h('div', { class: 'list tight cols2' }, ...ANIMS.map(row)));
+      frag.push(h('div', { class: 'hint' }, slot === 'in' ? 'How the selected clip appears. Set its speed under Animation in the clip settings.' : 'How the selected clip leaves. Set its speed under Animation in the clip settings.'), list);
+      this.body.replaceChildren(...frag);
+      this.markMotion();
+    }
   }
+  /** Highlight what the selected clip is using. */
+  private markMotion() {
+    const c = store.primary;
+    const cur = this.motionKind === 'in' ? c?.animIn?.type : this.motionKind === 'out' ? c?.animOut?.type : c?.trans?.type;
+    for (const r of this.motionRows) r.el.classList.toggle('on', r.id === cur);
+  }
+  /** Open the transition list (used by the cut buttons on the timeline). */
+  showTransitions() { this.motionKind = 'trans'; this.setTab('motion'); }
   applyAnim(slot: 'in' | 'out' | 'trans', id: string) {
-    const ids = store.sel.filter(i => store.clip(i) && store.clip(i)!.kind !== 'audio');
-    if (!ids.length) { toast('Select a clip first, or drop onto one', 'info'); return; }
-    for (const i of ids) store.edit(i, c => {
-      const dur = slot === 'trans' ? 0.5 : Math.min(0.6, c.dur / 2);
-      if (slot === 'in') c.animIn = { type: id, dur }; else if (slot === 'out') c.animOut = { type: id, dur }; else c.trans = { type: id, dur: Math.min(dur, 1.2) };
-    });
-    // show the animation or transition at its most visible moment
-    this.reveal(ids[0], c => slot === 'in' ? c.start + (c.animIn?.dur ?? 0.3) * 0.4 : slot === 'out' ? c.start + c.dur - (c.animOut?.dur ?? 0.3) * 0.6 : c.start - (c.trans?.dur ?? 0.5) * 0.5);
+    const field: AnimSlot = slot === 'in' ? 'animIn' : slot === 'out' ? 'animOut' : 'trans';
+    let ids = store.sel.filter(i => store.clip(i) && store.clip(i)!.kind !== 'audio');
+    if (slot === 'trans') {
+      // a transition needs a cut: without a selection that has one, take the cut nearest the playhead
+      const atCut = ids.filter(i => clipBefore(store.project, store.clip(i)!));
+      if (atCut.length) ids = atCut;
+      else {
+        const near = clipAtNearestCut(store.time);
+        if (near) { store.select([near.id]); ids = [near.id]; }
+        else ids = ids.filter(i => store.clip(i)!.start > 0.05);
+      }
+      if (!ids.length) { toast('A transition goes between two clips. Put two clips next to each other first.', 'info', 4000); return; }
+    } else if (!ids.length) { toast('Select a clip first, or drop onto one', 'info'); return; }
+    store.commit(p => { for (const i of ids) { const c = p.clips[i]; if (c) setAnim(c, field, id); } });
+    this.markMotion();
+    playAnim(ids[0], field);
   }
 
   // ----------------------------------------------------------------- Sounds

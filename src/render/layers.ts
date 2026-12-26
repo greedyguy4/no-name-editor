@@ -1,8 +1,9 @@
-import type { Clip, Project, Blend } from '../core/types';
+import type { Clip, Project, Blend, AnimSpec } from '../core/types';
 import { valueAt, hexToRgb, srcTimeAt } from '../core/clipmath';
 import { LOOK_BY_ID, ENHANCE } from '../core/catalog';
-import { ease01, clamp, lerp } from '../core/ease';
-import type { GPULayer, UVal } from './compositor';
+import { ease01, applyEase, clamp } from '../core/ease';
+import { plainUniforms, type GPULayer, type TransitionSpec, type UVal } from './compositor';
+import { SHADER_BY_ID, DIR_VEC, type TransDef, type TransDir } from './transitions';
 import { rasterText, rasterShape, rasterRec, textStepCount, type Raster } from './raster';
 
 export interface SourceInfo {
@@ -49,16 +50,17 @@ interface Anim {
 }
 const neutral = (): Anim => ({ dx: 0, dy: 0, ds: 1, dr: 0, op: 1, blur: 0, glitch: 0, split: 0, wipe: -1, wx: 1, wy: 0, iris: -1, flash: 0 });
 
-/** q: 0 = hidden/start … 1 = fully settled. */
-function kernel(type: string, q: number): Anim {
+/** q: 0 = hidden/start … 1 = fully settled. The clip's own settings can change the easing and the strength. */
+function kernel(spec: AnimSpec, q: number): Anim {
   const a = neutral();
   q = clamp(q, 0, 1);
   if (q >= 1) return a;
-  const e = ease01('out', q);
+  const own = spec.ease;
+  const e = own ? applyEase(own, q) : ease01('out', q);
   const inv = 1 - e;
-  switch (type) {
-    case 'fade': a.op = ease01('inout', q); break;
-    case 'pop': a.ds = Math.max(0.001, ease01('back', q)); a.op = Math.min(1, q * 5); break;
+  switch (spec.type) {
+    case 'fade': a.op = own ? e : ease01('inout', q); break;
+    case 'pop': a.ds = own ? e : ease01('back', q); a.op = Math.min(1, q * 5); break;
     case 'zoomIn': a.ds = 0.35 + 0.65 * e; a.op = Math.min(1, q * 3); break;
     case 'zoomOut': a.ds = 1.7 - 0.7 * e; a.op = Math.min(1, q * 3); break;
     case 'slideL': a.dx = -inv; break;
@@ -74,6 +76,15 @@ function kernel(type: string, q: number): Anim {
     case 'flash': a.op = ease01('inout', clamp((q - 0.25) / 0.5, 0, 1)); a.flash = Math.sin(clamp(q * 1.15, 0, 1) * Math.PI) * 0.85; break;
     case 'whip': a.dx = -inv * 1.1; a.blur = (1 - q) * 0.9; a.split = (1 - q) * 0.5; a.op = Math.min(1, q * 4); break;
   }
+  const k = spec.amt ?? 1;
+  if (k !== 1) {
+    // a shortened slide starts on screen, so it also fades in
+    if (k < 1 && spec.type.startsWith('slide')) a.op *= Math.min(1, q * 2.5 + k * k);
+    a.dx *= k; a.dy *= k; a.ds = 1 + (a.ds - 1) * k; a.dr *= k; a.blur *= k; a.glitch *= k; a.split *= k; a.flash *= k;
+  }
+  a.ds = Math.max(0.001, a.ds); a.op = clamp(a.op, 0, 1); a.blur = Math.max(0, a.blur);
+  if (a.wipe !== -1) a.wipe = Math.max(0, a.wipe);
+  if (a.iris !== -1) a.iris = Math.max(0, a.iris);
   return a;
 }
 function merge(a: Anim, b: Anim): Anim {
@@ -85,10 +96,31 @@ function merge(a: Anim, b: Anim): Anim {
   };
 }
 
+// -------------------------------------------------------- two-clip transitions
+/** The clip on the same track that ends where `c` begins. */
+export function clipBefore(p: Project, c: Clip): Clip | null {
+  const tol = 0.5 / Math.max(1, p.fps) + 1e-6;
+  for (const id in p.clips) {
+    const o = p.clips[id];
+    if (o.track === c.track && o.id !== c.id && o.start < c.start && Math.abs(o.start + o.dur - c.start) <= tol) return o;
+  }
+  return null;
+}
+/** A transition can't be longer than the clip it leaves. */
+const transLength = (spec: AnimSpec, before: Clip | null) => Math.max(0.05, before ? Math.min(spec.dur, before.dur) : spec.dur);
+
+function mixSpec(spec: AnimSpec, def: TransDef, progress: number, from: GPULayer[], to: GPULayer[]): TransitionSpec {
+  const dir = def.dirs?.includes(spec.dir as TransDir) ? spec.dir as TransDir : def.dirs?.[0];
+  return {
+    id: def.id, p: applyEase(spec.ease ?? def.ease, progress), amt: spec.amt ?? 1, soft: spec.soft ?? def.soft ?? 0,
+    dir: dir ? DIR_VEC[dir] : DIR_VEC.left, color: rgb3(spec.color ?? def.color ?? '#000000'), from, to,
+  };
+}
+
 // ----------------------------------------------------------------- helpers
 const hash = (x: number) => { const s = Math.sin(x * 127.1 + 311.7) * 43758.5453; return s - Math.floor(s); };
 
-function rgb3(hex: string): number[] { const [r, g, b] = hexToRgb(hex); return [r, g, b]; }
+function rgb3(hex: string): [number, number, number] { const [r, g, b] = hexToRgb(hex); return [r, g, b]; }
 
 export interface SrcDims { w: number; h: number }
 
@@ -101,9 +133,15 @@ export function containSize(sw: number, sh: number, W: number, H: number): [numb
 export function buildLayers(p: Project, t: number, prov: Provider): GPULayer[] {
   const W = p.w, H = p.h;
   const out: GPULayer[] = [];
+  const drawn = new Map<string, GPULayer>();
 
   for (const c of visibleClips(p, t)) {
     const lt = t - c.start;
+    // a transition that mixes both pictures (adjustment layers have no picture of their own, so they just fade)
+    const def = c.trans && lt < 0 && c.kind !== 'adjust' ? SHADER_BY_ID[c.trans.type] : undefined;
+    const before = def ? clipBefore(p, c) : null;
+    const length = def ? transLength(c.trans!, before) : 0;
+    if (def && lt < -length) continue;
     const ltc = clamp(lt, 0, c.dur);
     const v = (key: string) => valueAt(c, key, ltc);
 
@@ -120,9 +158,10 @@ export function buildLayers(p: Project, t: number, prov: Provider): GPULayer[] {
       [bw, bh] = containSize(tw, th, W, H);
     } else if (c.kind === 'text' && c.text) {
       const spec = c.text; const n = textStepCount(spec);
+      const after = Math.max(0, lt) - (spec.delay ?? 0), speed = spec.speed ?? 1;
       let step = 0;
-      if (spec.mode === 'type') step = Math.min(n, Math.ceil((Math.max(0, lt) / Math.max(0.2, c.dur * 0.7)) * n));
-      else if (spec.mode !== 'static') step = Math.min(Math.max(0, n - 1), Math.floor((Math.max(0, lt) / Math.max(0.01, c.dur)) * n));
+      if (spec.mode === 'type') step = after <= 0 ? 0 : Math.min(n, Math.ceil((after / Math.max(0.2, c.dur * 0.7)) * speed * n));
+      else if (spec.mode !== 'static') step = after < 0 ? -1 : Math.min(Math.max(0, n - 1), Math.floor((after / Math.max(0.01, c.dur)) * speed * n));
       const r: Raster = rasterText(spec, W, H, step);
       key = r.key; tw = r.canvas.width; th = r.canvas.height; bw = r.w; bh = r.h;
       src = prov.has(key) ? null : r.canvas;
@@ -145,9 +184,12 @@ export function buildLayers(p: Project, t: number, prov: Provider): GPULayer[] {
 
     // ---- animation (in / out / transition) -----------------------------------
     let an = neutral();
-    if (c.trans && lt < 0) an = merge(an, kernel(c.trans.type, (lt + c.trans.dur) / c.trans.dur));
-    if (c.animIn && lt >= 0) an = merge(an, kernel(c.animIn.type, lt / Math.max(0.05, c.animIn.dur)));
-    if (c.animOut) an = merge(an, kernel(c.animOut.type, (c.dur - lt) / Math.max(0.05, c.animOut.dur)));
+    if (c.trans && lt < 0 && !def) {
+      const spec = SHADER_BY_ID[c.trans.type] ? { ...c.trans, type: 'fade' } : c.trans;
+      an = merge(an, kernel(spec, (lt + c.trans.dur) / c.trans.dur));
+    }
+    if (c.animIn && lt >= 0) an = merge(an, kernel(c.animIn, lt / Math.max(0.05, c.animIn.dur)));
+    if (c.animOut) an = merge(an, kernel(c.animOut, (c.dur - lt) / Math.max(0.05, c.animOut.dur)));
 
     // ---- transform ---------------------------------------------------------------
     let x = v('x') + an.dx, y = v('y') + an.dy;
@@ -204,7 +246,7 @@ export function buildLayers(p: Project, t: number, prov: Provider): GPULayer[] {
       uBlur: blur, uGlow: glow, uGlowT: glow ? fv('glow', 'thr') : 0.5,
       uSplit: split, uSplitAng: fxOn('rgbsplit') ? fv('rgbsplit', 'ang') : 0,
       uGlitch: glitch, uGlitchSpd: fxOn('glitch') ? fv('glitch', 'spd') : 1,
-      uVhs: fxOn('vhs') ? fv('vhs', 'amt') : 0,
+      uVhs: fxOn('vhs') ? fv('vhs', 'amt') : 0, uVhsSpd: fxOn('vhs') ? fv('vhs', 'spd') : 1,
       uPixel: fxOn('pixelate') ? fv('pixelate', 'size') : 0,
       uMirror: fxOn('mirror') ? Math.round(fv('mirror', 'mode')) : 0,
       uWave: fxOn('wave') ? fv('wave', 'amt') : 0, uWaveF: fxOn('wave') ? fv('wave', 'freq') : 8, uWaveS: fxOn('wave') ? fv('wave', 'spd') : 2,
@@ -227,13 +269,23 @@ export function buildLayers(p: Project, t: number, prov: Provider): GPULayer[] {
       enh = { v, t: t, dt: 1 / Math.max(1, p.fps) };
     }
 
-    out.push({
+    const layer: GPULayer = {
       kind, key, src, w: tw, h: th, cx, cy, sw, sh, rot: (rot * Math.PI) / 180,
       blendMode: kind === 'adjust' ? 0 : BLEND_MODE[c.blend] ?? 0,
       mip: blur > 0 || glow > 0, lut, gen, u, enh,
-    });
+    };
+    if (!def) { out.push(layer); drawn.set(c.id, layer); continue; }
+
+    // take the leaving clip out of the stack and put the mix of the two in its place
+    const leaving = before ? drawn.get(before.id) : undefined;
+    const at = leaving ? out.indexOf(leaving) : -1;
+    const mixed: GPULayer = {
+      kind: 'transition', key: 'x:' + c.id, w: W, h: H, cx: W / 2, cy: H / 2, sw: W, sh: H, rot: 0,
+      blendMode: layer.blendMode, mip: false, u: plainUniforms(),
+      trans: mixSpec(c.trans!, def, (lt + length) / length, at >= 0 ? [leaving!] : [], [layer]),
+    };
+    if (at >= 0) out.splice(at, 1, mixed); else out.push(mixed);
   }
-  void lerp;
   return out;
 }
 
