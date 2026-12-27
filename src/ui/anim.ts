@@ -3,7 +3,7 @@
 import { store } from '../core/store';
 import { TRANSITION_BY_ID } from '../core/catalog';
 import { clamp } from '../core/ease';
-import { clipBefore } from '../render/layers';
+import { clipBefore, transSpan } from '../render/layers';
 import type { AnimSpec, Clip } from '../core/types';
 
 export type AnimSlot = 'animIn' | 'animOut' | 'trans';
@@ -11,12 +11,14 @@ export type AnimSlot = 'animIn' | 'animOut' | 'trans';
 /** The length an animation has at "Normal" speed. */
 export const baseDur = (slot: AnimSlot, type: string) => (slot === 'trans' ? TRANSITION_BY_ID[type]?.dur ?? 0.5 : 0.5);
 
-/** Set or clear an animation. Switching to another one keeps the chosen length and speed curve. */
+/** Set or clear an animation. Switching to another one keeps the speed curve, and the length if you set it yourself. */
 export function setAnim(c: Clip, slot: AnimSlot, type: string) {
   if (!type) { delete c[slot]; return; }
   const old = c[slot];
   const fresh = slot === 'trans' ? baseDur(slot, type) : Math.min(0.6, c.dur / 2);
-  const spec: AnimSpec = { type, dur: old?.dur ?? fresh };
+  // transitions each have their own natural length (the ones timed to a beat rely on it)
+  const keep = old && (slot !== 'trans' || Math.abs(old.dur - baseDur(slot, old.type)) > 0.001);
+  const spec: AnimSpec = { type, dur: keep ? old.dur : fresh };
   if (old?.ease) spec.ease = old.ease;
   c[slot] = spec;
 }
@@ -26,9 +28,8 @@ export function animWindow(id: string, slot: AnimSlot): { from: number; to: numb
   const c = store.clip(id); const a = c?.[slot]; if (!c || !a) return null;
   if (slot === 'animIn') { const d = Math.min(a.dur, c.dur); return { from: c.start, to: c.start + d, rest: c.start + d * 0.4 }; }
   if (slot === 'animOut') { const d = Math.min(a.dur, c.dur), end = c.start + c.dur; return { from: end - d, to: end, rest: end - d * 0.6 }; }
-  const before = clipBefore(store.project, c);
-  const d = before ? Math.min(a.dur, before.dur) : a.dur;
-  return { from: c.start - d, to: c.start, rest: Math.max(0, c.start - d * 0.5) };
+  const { pre, post, lead } = transSpan(c, clipBefore(store.project, c));
+  return { from: c.start - pre, to: c.start + post, rest: Math.max(0, lead < 1 ? c.start + Math.min(post * 0.25, 0.2) : c.start - pre * 0.5) };
 }
 
 /** Put the playhead inside the animation if it isn't there, so that a change to it shows. */

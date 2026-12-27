@@ -106,13 +106,27 @@ export function clipBefore(p: Project, c: Clip): Clip | null {
   }
   return null;
 }
-/** A transition can't be longer than the clip it leaves. */
-const transLength = (spec: AnimSpec, before: Clip | null) => Math.max(0.05, before ? Math.min(spec.dur, before.dur) : spec.dur);
+/**
+ * When a clip's transition runs, in seconds before and after the cut. Most end at the cut; the ones with a `lead`
+ * carry on into the arriving clip. It can't be longer than the clips it plays over. With nothing before the clip,
+ * only the part after the cut is left.
+ */
+export function transSpan(c: Clip, before: Clip | null): { pre: number; post: number; lead: number } {
+  const spec = c.trans; if (!spec) return { pre: 0, post: 0, lead: 1 };
+  const lead = c.kind === 'adjust' ? 1 : SHADER_BY_ID[spec.type]?.lead ?? 1;
+  let d = Math.max(0.05, spec.dur);
+  if (before) d = Math.min(d, before.dur / lead);
+  if (lead < 1) d = Math.min(d, c.dur / (1 - lead));
+  return { pre: before || lead >= 1 ? d * lead : 0, post: d * (1 - lead), lead };
+}
 
 function mixSpec(spec: AnimSpec, def: TransDef, progress: number, from: GPULayer[], to: GPULayer[]): TransitionSpec {
+  // the speed curve shapes what happens after the lead: the cut itself has to stay at p = lead
+  const lead = def.lead ?? 1, ease = spec.ease ?? def.ease;
+  const eased = lead >= 1 ? applyEase(ease, progress) : progress <= lead ? progress : lead + (1 - lead) * applyEase(ease, (progress - lead) / (1 - lead));
   const dir = def.dirs?.includes(spec.dir as TransDir) ? spec.dir as TransDir : def.dirs?.[0];
   return {
-    id: def.id, p: applyEase(spec.ease ?? def.ease, progress), amt: spec.amt ?? 1, soft: spec.soft ?? def.soft ?? 0,
+    id: def.id, p: eased, amt: spec.amt ?? 1, soft: spec.soft ?? def.soft ?? 0,
     dir: dir ? DIR_VEC[dir] : DIR_VEC.left, color: rgb3(spec.color ?? def.color ?? '#000000'), from, to,
   };
 }
@@ -138,10 +152,11 @@ export function buildLayers(p: Project, t: number, prov: Provider): GPULayer[] {
   for (const c of visibleClips(p, t)) {
     const lt = t - c.start;
     // a transition that mixes both pictures (adjustment layers have no picture of their own, so they just fade)
-    const def = c.trans && lt < 0 && c.kind !== 'adjust' ? SHADER_BY_ID[c.trans.type] : undefined;
-    const before = def ? clipBefore(p, c) : null;
-    const length = def ? transLength(c.trans!, before) : 0;
-    if (def && lt < -length) continue;
+    const shader = c.trans && c.kind !== 'adjust' ? SHADER_BY_ID[c.trans.type] : undefined;
+    const before = shader && (lt < 0 || (shader.lead ?? 1) < 1) ? clipBefore(p, c) : null;
+    const span = shader ? transSpan(c, before) : null;
+    if (span && lt < -span.pre - 1e-9) continue;
+    const def = span && lt < span.post - 1e-9 ? shader : undefined;
     const ltc = clamp(lt, 0, c.dur);
     const v = (key: string) => valueAt(c, key, ltc);
 
@@ -282,7 +297,7 @@ export function buildLayers(p: Project, t: number, prov: Provider): GPULayer[] {
     const mixed: GPULayer = {
       kind: 'transition', key: 'x:' + c.id, w: W, h: H, cx: W / 2, cy: H / 2, sw: W, sh: H, rot: 0,
       blendMode: layer.blendMode, mip: false, u: plainUniforms(),
-      trans: mixSpec(c.trans!, def, (lt + length) / length, at >= 0 ? [leaving!] : [], [layer]),
+      trans: mixSpec(c.trans!, def, lt < 0 ? span!.lead * (1 + lt / span!.pre) : span!.lead + (1 - span!.lead) * (lt / span!.post), at >= 0 ? [leaving!] : [], [layer]),
     };
     if (at >= 0) out.splice(at, 1, mixed); else out.push(mixed);
   }

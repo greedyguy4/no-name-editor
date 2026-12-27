@@ -4,6 +4,9 @@
 // To add one: add an entry to SHADER_TRANSITIONS with a `vec4 tx(vec2 uv)` body. uv is 0..1 with (0,0) at the top left.
 // p runs 0 -> 1 (it may overshoot with the "Overshoot" and "Springy" easings). At p = 0 the result must be exactly A
 // and at p = 1 exactly B, or the cut will jump.
+//
+// A transition with a `lead` below 1 keeps moving after the cut: p = lead is the cut itself, and from there on A is
+// gone (it may sit on the first clip of a track too), so the shader must only use B once p >= lead.
 
 import type { EaseName } from '../core/types';
 
@@ -17,6 +20,7 @@ export interface TransDef {
   dirs?: TransDir[];           // directions offered, the first one is the default
   color?: string;              // default colour, for the ones that use a colour
   soft?: number;               // default edge softness (0..1), for the ones with an edge
+  lead?: number;               // share of the length that plays before the cut; the rest plays on the arriving clip (default 1: all before)
   glsl: string;
 }
 
@@ -123,7 +127,78 @@ vec3 quad(vec2 s, vec3 o, vec3 u, vec3 v){
 }
 `;
 
+// ------------------------------------------------------------------ the ones that keep moving after the cut
+const num = (x: number) => x.toFixed(5);
+/** A value over time as [seconds from the cut, value] points with straight lines between. Two points at one time make a jump. */
+const curve = (name: string, pts: [number, number][]) => `
+float ${name}(float s){
+${pts.slice(1).map(([t1, v1], i) => { const [t0, v0] = pts[i]; return t1 > t0 ? `  if (s < ${num(t1)}) return mix(${num(v0)}, ${num(v1)}, sat((s - ${num(t0)})/${num(t1 - t0)}));\n` : ''; }).join('')}  return ${num(pts[pts.length - 1][1])};
+}`;
+const SMEAR = `
+// smear along \`ax\` (in frame widths and heights). \`edge\`: leave what is outside the picture empty instead of mirroring it
+vec4 take(bool second, bool edge, vec2 q){ return second ? (edge ? B(q) : Bm(q)) : Am(q); }
+vec4 smear(bool second, bool edge, vec2 q, vec2 ax){
+  if (dot(ax, ax) < 1e-6) return take(second, edge, q);
+  int n = N*4;
+  float jit = hash(gl_FragCoord.xy);
+  vec4 c = vec4(0.0);
+  for (int i = 0; i < n; i++) c += take(second, edge, q + ax*((float(i) + jit)/float(n) - 0.5));
+  return c/float(n);
+}
+// brighten like opening the exposure
+vec4 expose(vec4 c, float gain, float lift){ return vec4(min(c.rgb*(1.0 + gain) + lift*c.a, vec3(c.a)), c.a); }
+`;
+/** Their movement is written in seconds, as it runs at the default length; `since()` is the time from the cut. */
+const settling = (def: Omit<TransDef, 'glsl' | 'ease'> & { lead: number }, glsl: string): TransDef => ({
+  ...def, ease: 'linear',
+  glsl: `float since(){ float s = (p - ${num(def.lead)})*${num(def.dur)}; return abs(s) < 1e-4 ? 0.0 : s; }\n` + SMEAR + glsl,
+});
+
+const shakeBlur = settling({ id: 'shakeBlur', name: 'Blur shake', group: 'Blur', dur: 0.6, lead: 0.2, amt: 'Blur', dirs: HV },
+  curve('streak', [[-0.12, 0], [-0.08, 0.015], [-0.04, 0.048], [0, 0.17], [0.04, 0.17], [0.08, 0.27], [0.12, 0.17], [0.16, 0.14], [0.2, 0.086], [0.24, 0.086], [0.28, 0.064], [0.32, 0.036], [0.36, 0.027], [0.4, 0.014], [0.44, 0]])
+  + curve('jolt', [[-0.12, 0], [-0.08, 0.008], [-0.04, 0], [0, -0.01], [0.04, 0.03], [0.08, -0.035], [0.12, -0.065], [0.16, 0.005], [0.2, 0.025], [0.24, -0.01], [0.28, -0.005], [0.32, 0.01], [0.36, 0.008], [0.42, 0]])
+  + curve('glow', [[-0.04, 0], [0, 0.04], [0.04, 0.09], [0.16, 0.09], [0.28, 0.04], [0.44, 0]]) + `
+vec4 tx(vec2 uv){
+  float s = since(), k = sat(amt*4.0);
+  vec4 c = smear(s >= 0.0, false, uv - dir*jolt(s)*amt, dir*streak(s)*amt);
+  return expose(c, glow(s)*k, 0.0);
+}`);
+
+const bounceFlash = settling({ id: 'bounceFlash', name: 'Bounce flash', group: 'Camera', dur: 0.85, lead: 0.1, amt: 'Strength', dirs: ['up', 'down', 'left', 'right'] },
+  curve('kick', [[-0.085, 0], [-0.04, 0.012], [0, 0.056], [0.04, -0.09], [0.08, -0.091], [0.12, -0.03], [0.16, 0.027], [0.2, 0.033], [0.24, 0.014], [0.28, -0.009], [0.32, -0.009], [0.36, -0.002], [0.4, 0.007], [0.44, 0.01], [0.48, 0.006], [0.52, 0.006], [0.56, 0.003], [0.6, 0]])
+  + curve('push', [[0, 1], [0.08, 1.015], [0.12, 1.022], [0.2, 1.04], [0.36, 1.04], [0.44, 1.022], [0.52, 1.012], [0.6, 1]])
+  + curve('streak', [[-0.085, 0], [-0.04, 0.02], [0, 0.087], [0.04, 0.087], [0.08, 0.06], [0.12, 0.025], [0.16, 0.012], [0.24, 0]])
+  + curve('gain', [[-0.085, 0], [-0.04, 0.1], [0, 0.3], [0.08, 0.45], [0.16, 0.33], [0.32, 0.31], [0.48, 0.17], [0.6, 0.08], [0.68, 0.03], [0.76, 0]])
+  + curve('veil', [[-0.085, 0], [-0.04, 0.03], [0, 0.09], [0.08, 0.05], [0.16, 0.06], [0.32, 0.03], [0.48, 0.01], [0.68, 0]]) + `
+vec4 tx(vec2 uv){
+  float s = since();
+  vec2 q = scaled(uv - dir*kick(s)*amt, 1.0 + (push(s) - 1.0)*amt);
+  vec4 c = smear(s >= 0.0, false, q, abs(dir)*streak(s)*amt);
+  return expose(c, gain(s)*amt, veil(s)*amt);
+}`);
+
+const ringDrop = settling({ id: 'ringDrop', name: 'Ring drop', group: 'Light', dur: 0.8, lead: 0.1, amt: 'Strength', dirs: ['down', 'up', 'right', 'left'] },
+  curve('travel', [[-0.08, 0], [-0.04, 0.06], [0, 0.25], [0, -0.55], [0.04, -0.16], [0.08, 0]])
+  + curve('zoom', [[0, 1], [0.04, 1], [0.08, 0.94], [0.12, 0.92], [0.16, 0.9], [0.2, 0.9], [0.24, 0.92], [0.28, 0.97], [0.32, 1], [0.36, 1.02], [0.4, 1.03], [0.44, 1.03], [0.52, 1.02], [0.6, 1.01], [0.68, 1]])
+  + curve('streak', [[-0.08, 0], [-0.04, 0.08], [0, 0.3], [0, 0.4], [0.04, 0.13], [0.08, 0.02], [0.16, 0.006], [0.24, 0]])
+  + curve('gain', [[0.08, 0], [0.12, 0.12], [0.16, 0.2], [0.28, 0.2], [0.36, 0.16], [0.44, 0.12], [0.52, 0.07], [0.6, 0.04], [0.68, 0.02], [0.72, 0]])
+  + curve('halo', [[0.04, 0], [0.08, 0.25], [0.12, 0.6], [0.16, 0.66], [0.24, 0.62], [0.32, 0.5], [0.4, 0.36], [0.48, 0.24], [0.56, 0.12], [0.68, 0]]) + `
+// one broad ring with soft edges; centre radius and width are in frame widths
+float ring(float r, float mid, float wide){ float d = (r - mid)/wide; return exp(-d*d*d*d); }
+vec4 tx(vec2 uv){
+  float s = since();
+  vec2 q = scaled(uv - dir*travel(s)*amt, 1.0 + (zoom(s) - 1.0)*amt);
+  vec4 c = smear(s >= 0.0, s >= 0.0 && s < 0.08, q, abs(dir)*streak(s)*amt);
+  c = expose(c, gain(s)*amt, gain(s)*amt*0.15);
+  float r = length((uv - 0.5)*vec2(1.0, 1.0/AR));
+  float light = ring(r, 0.06 + 0.95*s, 0.06) + 0.9*ring(r, 0.49 + 0.45*(s - 0.16), 0.045);
+  // a milky white laid over the picture: full on bright areas (where added light would not show), gentler on dark ones
+  float bright = smoothstep(0.2, 0.85, dot(c.rgb, vec3(0.299, 0.587, 0.114)));
+  return vec4(mix(c.rgb, vec3(0.915, 0.93, 0.94)*c.a, sat(halo(s)*amt*light*mix(0.45, 1.0, bright))), c.a);
+}`);
+
 export const SHADER_TRANSITIONS: TransDef[] = [
+  shakeBlur, bounceFlash, ringDrop,
   // ------------------------------------------------------------------ Basic
   { id: 'dipBlack', name: 'Dip to black', group: 'Basic', dur: 0.8, ease: 'linear', amt: 'Hold', color: '#000000', glsl: dip },
   { id: 'dipWhite', name: 'Dip to white', group: 'Basic', dur: 0.6, ease: 'linear', amt: 'Hold', color: '#ffffff', glsl: dip },

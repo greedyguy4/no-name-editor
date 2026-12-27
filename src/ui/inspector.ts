@@ -6,7 +6,7 @@ import {
   type PDef, TRANSFORM, CROP, SPEED, VOLUME, COLOR_BASIC, COLOR_FINISH, WHEELS, LOOK_MIX, LUT_MIX, LOOKS, FX_DEFS, FX_BY_ID, ENHANCE, ENHANCE_PRESETS,
   ANIMS, ANIM_BY_ID, TRANSITIONS, TRANSITION_BY_ID, EASINGS, type AnimDef, type TransMeta, GEN_BY_ID, FONTS, fontLabel, TEXT_STYLES, pdefOf,
 } from '../core/catalog';
-import { TRANSITION_GROUPS, DIR_NAMES, type TransDir } from '../render/transitions';
+import { TRANSITION_GROUPS, DIR_NAMES, SHADER_BY_ID, type TransDir } from '../render/transitions';
 import { setAnim, baseDur, showAnim, playAnim, transitionEverywhere, type AnimSlot } from './anim';
 import { valueAt, hasKeys, clipEnd } from '../core/clipmath';
 import { EASE_PRESETS, applyEase, clamp } from '../core/ease';
@@ -419,7 +419,7 @@ export class Inspector {
       ...this.animBlock(c, 'animIn', 'In'),
       ...this.animBlock(c, 'animOut', 'Out'),
       ...this.animBlock(c, 'trans', 'Transition'),
-      h('div', { class: 'hint' }, 'A transition plays over the end of the previous clip on the same track. To move a clip by hand, use the keyframe buttons next to Position, Size and Rotation.'),
+      h('div', { class: 'hint' }, 'A transition plays over the end of the previous clip on the same track; some carry on into this one. To move a clip by hand, use the keyframe buttons next to Position, Size and Rotation.'),
     ];
   }
 
@@ -447,7 +447,9 @@ export class Inspector {
     };
     const current = () => store.clip(id)?.[slot];
     const body: Node[] = [];
-    if (slot === 'trans' && !clipBefore(store.project, c)) body.push(h('div', { class: 'hint warn' }, 'There is no clip right before this one on its track. Move it up against the previous clip so there is something to change from.'));
+    if (slot === 'trans' && !clipBefore(store.project, c)) body.push((SHADER_BY_ID[spec.type]?.lead ?? 1) < 1
+      ? h('div', { class: 'hint' }, 'No clip comes right before this one, so it plays as an opening on this clip.')
+      : h('div', { class: 'hint warn' }, 'There is no clip right before this one on its track. Move it up against the previous clip so there is something to change from.'));
 
     const speeds: { id: string; name: string; k: number }[] = [{ id: 'slow', name: 'Slow', k: 2 }, { id: 'normal', name: 'Normal', k: 1 }, { id: 'fast', name: 'Fast', k: 0.6 }, { id: 'vfast', name: 'Very fast', k: 0.35 }];
     const lengthOf = (k: number) => Math.round(base * k * 20) / 20;

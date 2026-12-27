@@ -7,7 +7,7 @@ import { mediaRT, importFiles, thumbAt, isOffline } from '../media/media';
 import { SOUNDS, ensureSound } from '../media/synth';
 import { openCaptions } from './dialogs';
 import { hasLookSource, lookThumb } from './thumbs';
-import { TRANSITION_GROUPS } from '../render/transitions';
+import { TRANSITION_GROUPS, SHADER_BY_ID } from '../render/transitions';
 import { setAnim, playAnim, clipAtNearestCut, type AnimSlot } from './anim';
 import { clipBefore } from '../render/layers';
 
@@ -323,13 +323,15 @@ export class Library {
     const field: AnimSlot = slot === 'in' ? 'animIn' : slot === 'out' ? 'animOut' : 'trans';
     let ids = store.sel.filter(i => store.clip(i) && store.clip(i)!.kind !== 'audio');
     if (slot === 'trans') {
+      // the ones that carry on after the cut also work as an opening, on a clip with nothing before it
+      const opens = (SHADER_BY_ID[id]?.lead ?? 1) < 1;
       // a transition needs a cut: without a selection that has one, take the cut nearest the playhead
       const atCut = ids.filter(i => clipBefore(store.project, store.clip(i)!));
       if (atCut.length) ids = atCut;
       else {
         const near = clipAtNearestCut(store.time);
         if (near) { store.select([near.id]); ids = [near.id]; }
-        else ids = ids.filter(i => store.clip(i)!.start > 0.05);
+        else ids = ids.filter(i => opens || store.clip(i)!.start > 0.05);
       }
       if (!ids.length) { toast('A transition goes between two clips. Put two clips next to each other first.', 'info', 4000); return; }
     } else if (!ids.length) { toast('Select a clip first, or drop onto one', 'info'); return; }

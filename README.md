@@ -18,7 +18,8 @@ as you work, and each can be renamed, duplicated, deleted or saved out as a proj
 
 ## Transitions and animation
 
-- 66 transitions in ten groups. Click the square between two clips on the timeline, or use the Motion tab.
+- 69 transitions in ten groups. Click the square between two clips on the timeline, or use the Motion tab.
+- Blur shake, Bounce flash and Ring drop keep moving on the arriving clip after the cut, and also work as the opening of the first clip.
 - Every transition and in / out animation has its own length, speed curve and, where it applies, strength,
   direction, colour and edge softness. "Use on every cut" copies a transition and its settings along the track.
 - Animated text has an effect speed and a start delay. Animated effects and overlays have a speed slider.
@@ -95,7 +96,7 @@ newer (`libwebkit2gtk-4.1`) for WebGL 2 and WebCodecs. These releases ship it th
 Install the `.deb`, letting apt fetch the dependencies (WebKitGTK and the GStreamer plugins the video codecs need):
 
     sudo apt update
-    sudo apt install ./No-name-editor_0.1.1_amd64.deb
+    sudo apt install ./No-name-editor_0.2.0_amd64.deb
 
 If apt reports that `libwebkit2gtk-4.1-0` is too old, run `sudo apt full-upgrade` first (Ubuntu 22.04 and Debian 12 get the newer WebKitGTK as a security update).
 

@@ -3,7 +3,7 @@ import { store } from '../core/store';
 import type { Clip, Track } from '../core/types';
 import { clipEnd, srcTimeAt } from '../core/clipmath';
 import { GEN_BY_ID, LOOK_BY_ID, TRANSITION_BY_ID } from '../core/catalog';
-import { clipBefore } from '../render/layers';
+import { clipBefore, transSpan } from '../render/layers';
 import { mediaRT, thumbAt, ensurePeaks, PEAKS_PER_SEC } from '../media/media';
 import { DND, type Payload } from './library';
 import { detectBeats } from '../media/beats';
@@ -305,7 +305,10 @@ export class Timeline {
     const kids: Node[] = [];
     if ((c.kind === 'video' || c.kind === 'image') && rt?.thumbs) kids.push(this.thumbCanvas(c, w, H));
     else if (c.kind === 'audio' && rt) { if (!rt.peaks) void ensurePeaks(c.media!); kids.push(this.waveCanvas(c, w, H)); }
-    if (c.trans) kids.push(h('div', { class: 'trans', style: { width: c.trans.dur * this.z + 'px', left: -c.trans.dur * this.z + 'px' }, title: 'Transition: ' + (TRANSITION_BY_ID[c.trans.type]?.name ?? c.trans.type) }));
+    if (c.trans) {
+      const { pre, post } = transSpan(c, clipBefore(store.project, c));
+      kids.push(h('div', { class: 'trans', style: { width: (pre + post) * this.z + 'px', left: -pre * this.z + 'px' }, title: 'Transition: ' + (TRANSITION_BY_ID[c.trans.type]?.name ?? c.trans.type) }));
+    }
     if (c.animIn) kids.push(h('div', { class: 'anim-in', style: { width: Math.min(c.dur, c.animIn.dur) * this.z + 'px' } }));
     if (c.animOut) kids.push(h('div', { class: 'anim-out', style: { width: Math.min(c.dur, c.animOut.dur) * this.z + 'px' } }));
     const spd = c.kf.spd ? 0 : (c.p.spd ?? 1);
