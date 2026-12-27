@@ -183,7 +183,7 @@ export class Library {
       btn(working ? 'Analysing…' : 'Auto Enhance', { icon: 'wand', class: 'primary', disabled: !ids.length || working, title: 'Measure the footage and choose the settings for it', onclick: () => void autoEnhance(ids) }),
       on.length ? btn(on.every(c => c.fx.find(f => f.id === 'enhance')!.on) ? 'Show original' : 'Show enhanced', { title: 'Switch the enhancer off and on to compare', onclick: () => compareEnhance(ids) }) : null,
       on.length ? btn('Remove', { class: 'ghost', title: 'Take the enhancer off the selected clips', onclick: () => removeEnhance(ids) }) : null));
-    frag.push(h('div', { class: 'hint' }, 'Auto Enhance checks noise, softness, compression, size, exposure and colour, then fills in the settings below. Every setting stays adjustable in the clip\'s Quality enhancer section.'));
+    frag.push(h('div', { class: 'hint' }, 'Auto Enhance checks noise, softness, compression, size, exposure and colour, then fills in the settings below, including how strongly to bring out texture. Every setting stays adjustable in the clip\'s Quality enhancer section.'));
     frag.push(h('div', { class: 'group' }, 'Presets'));
     frag.push(h('div', { class: 'list tight' }, ...ENHANCE_PRESETS.map(pr =>
       h('button', { class: 'row', type: 'button', disabled: !ids.length, title: pr.blurb, onclick: () => applyPreset(pr.id, ids) }, h('span', { class: 'rname' }, pr.name), h('span', { class: 'rdesc' }, pr.blurb)))));
@@ -197,7 +197,7 @@ export class Library {
     const cats = [...new Set(FX_DEFS.filter(f => f.id !== 'enhance').map(f => f.cat))];
     const frag: Node[] = [this.head('Effects', btn('Adjustment layer', { icon: 'layers', title: 'Grade or apply effects to everything underneath', onclick: () => store.addAdjust() }))];
     frag.push(h('div', { class: 'hint' }, 'Applies to the selected clips. An adjustment layer affects every clip beneath it.'));
-    frag.push(h('button', { class: 'row', type: 'button', onclick: () => this.setTab('quality') }, h('span', { class: 'rname' }, 'Quality enhancer'), h('span', { class: 'rdesc' }, 'Denoise, sharpen, upscale and auto-correct footage. Opens the Quality tab.')));
+    frag.push(h('button', { class: 'row', type: 'button', onclick: () => this.setTab('quality') }, h('span', { class: 'rname' }, 'Quality enhancer'), h('span', { class: 'rdesc' }, 'Bring out texture, denoise, sharpen, upscale and auto-correct footage. Opens the Quality tab.')));
     for (const cat of cats) {
       frag.push(h('div', { class: 'group' }, cat));
       frag.push(h('div', { class: 'list tight' }, ...FX_DEFS.filter(f => f.cat === cat && f.id !== 'enhance').map(f => {

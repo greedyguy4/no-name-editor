@@ -224,7 +224,9 @@ export function buildLayers(p: Project, t: number, prov: Provider): GPULayer[] {
       const v: Record<string, number> = {};
       for (const d of ENHANCE) v[d.k] = fv('enhance', d.k);
       if (c.kind !== 'video') v.tmp = 0;
-      enh = { v, t: t, dt: 1 / Math.max(1, p.fps) };
+      const m = c.media ? p.media[c.media] : undefined;
+      const full = m ? Math.max(m.w, m.h) : 0;
+      enh = { v, t: t, dt: 1 / Math.max(1, p.fps), ratio: full ? Math.min(1, Math.max(tw, th) / full) : 1 };
     }
 
     out.push({

@@ -360,7 +360,7 @@ export class Inspector {
       f ? btn(null, { icon: 'close', class: 'mini ghost', title: 'Remove the enhancer from this clip', onclick: () => removeEnhance([id]) }) : null));
     out.push(h('div', { class: 'quick-row' }, ...ENHANCE_PRESETS.map(pr => h('button', { class: 'quick', type: 'button', title: pr.blurb, onclick: () => applyPreset(pr.id, [id]) }, pr.name))));
     if (!f) {
-      out.push(h('div', { class: 'hint' }, 'One click fixes noise, softness, compression blocks, size, light and colour. Pick a preset for a quick start, or Auto Enhance to have the clip measured first.'));
+      out.push(h('div', { class: 'hint' }, 'One click brings out texture and fixes noise, softness, compression blocks, size, light and colour. Pick a preset for a quick start, or Auto Enhance to have the clip measured first.'));
       return out;
     }
     let group = '';
@@ -388,7 +388,7 @@ export class Inspector {
     out.push(btn('Reset fine-tuning', { class: 'mini', title: 'Put every fine-tuning value back to its default', onclick: () => store.edit(id, cc => {
       const x = cc.fx.find(q => q.id === 'enhance'); if (x) for (const d of ENHANCE) if (d.adv) x.p[d.k] = d.def;
     }) }));
-    out.push(h('div', { class: 'hint' }, 'The defaults suit most footage. Search range (0 = automatic) and motion range trade speed for accuracy; keep detail decides how much fine texture the noise filter protects, and colour blend how freely it smooths colour noise. Halo guard and ghost guard stop the sharpener and the temporal filter from leaving artefacts. Black point, white point and midtones are a final levels pass.'));
+    out.push(h('div', { class: 'hint' }, 'The defaults suit most footage. Search range (0 = automatic) and motion range trade speed for accuracy; noise level 0 measures every frame by itself (Auto Enhance fills in what it found, and a higher number cleans harder), keep detail decides how much fine texture the noise filter protects, and colour blend how freely it smooths colour noise. Halo guard and ghost guard stop the sharpener and the temporal filter from leaving artefacts. Black point, white point and midtones are a final levels pass.'));
     return out;
   }
 

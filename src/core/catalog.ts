@@ -91,6 +91,7 @@ export const ENHANCE: PDef[] = [
   { ...pct('tmp', 'Temporal noise', 0, 1.2, 0.4), group: 'Clean up' },
   { ...pct('deb', 'Blocking', 0, 1.5, 0), group: 'Clean up' },
   { ...pct('ban', 'Banding', 0, 1.5, 0), group: 'Clean up' },
+  { ...pct('tex', 'Texture', 0, 1.5, 0.4), group: 'Detail', simple: true },
   { ...pct('det', 'Sharpen', 0, 1.5, 0.35), group: 'Detail', simple: true },
   { ...pct('dbl', 'Deblur', 0, 1.5, 0), group: 'Detail' },
   { ...pct('clr', 'Clarity', 0, 1.5, 0), group: 'Detail', simple: true },
@@ -99,6 +100,7 @@ export const ENHANCE: PDef[] = [
   { ...pct('vib', 'Vibrance', 0, 1.5, 0), group: 'Light & colour', simple: true },
   { ...pct('gra', 'Film grain', 0, 1.5, 0), group: 'Finish' },
   // fine-tuning (Pro mode, "Fine-tune" section). Defaults reproduce the behaviour of the simple controls.
+  { ...num('nlv', 'Noise level', 0, 40, 0, 0.5), group: 'Noise engine', adv: true },
   { ...pct('dnc', 'Colour blend', 0.5, 2, 1), group: 'Noise engine', adv: true },
   { ...pct('dpr', 'Keep detail', 0, 1, 0.4), group: 'Noise engine', adv: true },
   { ...num('nsr', 'Search range', 0, 3, 0, 1, ' px'), group: 'Noise engine', adv: true },
@@ -118,13 +120,14 @@ export const ENHANCE: PDef[] = [
 export const ENHANCE_KEYS = ENHANCE.map(d => d.k);
 export interface EnhancePreset { id: string; name: string; blurb: string; p: Record<string, number> }
 export const ENHANCE_PRESETS: EnhancePreset[] = [
-  { id: 'clean', name: 'Clean up', blurb: 'Light noise and blocking removal, a little sharpening', p: { den: 0.35, tmp: 0.45, deb: 0.25, ban: 0.15, det: 0.3, clr: 0.1 } },
-  { id: 'phone', name: 'Phone video', blurb: 'Cleaner, punchier phone footage with balanced light', p: { den: 0.3, tmp: 0.4, deb: 0.2, det: 0.4, clr: 0.25, shd: 0.25, hil: 0.15, vib: 0.25 } },
-  { id: 'up2', name: 'Upscale 2×', blurb: 'Double the resolution with clean edges', p: { scale: 2, den: 0.25, tmp: 0.3, deb: 0.2, ban: 0.1, det: 0.5, dbl: 0.2, clr: 0.1 } },
-  { id: 'restore', name: 'Restore old footage', blurb: 'Noisy, blocky, soft video: clean, sharpen and upscale', p: { scale: 2, den: 0.6, tmp: 0.55, deb: 0.6, ban: 0.4, det: 0.45, dbl: 0.35, clr: 0.2, shd: 0.3, hil: 0.2, vib: 0.3, gra: 0.2 } },
-  { id: 'lowlight', name: 'Low light', blurb: 'Strong noise reduction and lifted shadows', p: { den: 0.7, tmp: 0.6, deb: 0.2, det: 0.3, clr: 0.15, shd: 0.6, hil: 0.1, vib: 0.3, gra: 0.15 } },
-  { id: 'polish', name: 'Cinematic polish', blurb: 'Depth, colour and a touch of grain on good footage', p: { den: 0.15, tmp: 0.2, det: 0.3, clr: 0.3, shd: 0.2, hil: 0.25, vib: 0.25, gra: 0.12 } },
-  { id: 'sharp', name: 'Sharpen only', blurb: 'Crisper detail, nothing else changes', p: { det: 0.6, dbl: 0.2 } },
+  { id: 'texture', name: 'Texture boost', blurb: 'Brings out fabric, hair, skin, foliage and surface detail', p: { den: 0.25, tmp: 0.3, tex: 0.9, det: 0.15, clr: 0.2 } },
+  { id: 'clean', name: 'Clean up', blurb: 'Removes noise and blocking while keeping texture', p: { den: 0.6, tmp: 0.5, deb: 0.3, ban: 0.2, tex: 0.25, det: 0.1 } },
+  { id: 'phone', name: 'Phone video', blurb: 'Cleaner, punchier phone footage with balanced light', p: { den: 0.45, tmp: 0.4, deb: 0.2, tex: 0.45, det: 0.15, clr: 0.2, shd: 0.25, hil: 0.15, vib: 0.25 } },
+  { id: 'up2', name: 'Upscale 2×', blurb: 'Double the resolution with crisp edges and texture', p: { scale: 2, den: 0.3, tmp: 0.3, deb: 0.2, ban: 0.1, tex: 0.4, det: 0.2 } },
+  { id: 'restore', name: 'Restore old footage', blurb: 'Noisy, blocky, soft video: clean, sharpen and upscale', p: { scale: 2, den: 0.75, tmp: 0.6, deb: 0.6, ban: 0.4, tex: 0.35, det: 0.2, dbl: 0.15, clr: 0.15, shd: 0.3, hil: 0.2, vib: 0.3 } },
+  { id: 'lowlight', name: 'Low light', blurb: 'Strong noise reduction and lifted shadows', p: { den: 0.9, tmp: 0.65, deb: 0.2, tex: 0.25, det: 0.1, clr: 0.15, shd: 0.6, hil: 0.1, vib: 0.3 } },
+  { id: 'polish', name: 'Cinematic polish', blurb: 'Depth, colour and a touch of grain on good footage', p: { den: 0.2, tmp: 0.2, tex: 0.35, det: 0.15, clr: 0.3, shd: 0.2, hil: 0.25, vib: 0.25, gra: 0.12 } },
+  { id: 'sharp', name: 'Sharpen only', blurb: 'Crisper detail, nothing else changes', p: { tex: 0.4, det: 0.45, dbl: 0.2 } },
 ];
 /** Every enhance setting for a preset: anything the preset doesn't name goes to "off" (upscale to 1×). */
 export function enhanceValues(p: Record<string, number>): Record<string, number> {

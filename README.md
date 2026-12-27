@@ -18,31 +18,43 @@ on the timeline and press **Auto Enhance**. It samples the clip, measures noise,
 exposure and colour, then sets everything for that footage. If the clip has no colour grade yet it also nudges exposure,
 contrast, saturation and white balance. Every value stays adjustable afterwards, and "Show original" flips the effect off and on for comparing.
 
-Presets: Clean up, Phone video, Upscale 2x, Restore old footage, Low light, Cinematic polish, Sharpen only.
+Presets: Texture boost, Clean up, Phone video, Upscale 2x, Restore old footage, Low light, Cinematic polish, Sharpen only.
 
 Strength: **Strength** is a master slider (0 to 150%) that scales every cleaning and detail control at once, and each control goes up to 150%,
 so footage that needs more than a preset gives can be pushed well past it. In **Pro** mode a second section, **Enhancer fine-tuning**, opens up the engines:
 
-- Noise engine: colour blend, keep detail (how much fine texture the filter protects), search range (0 = automatic).
+- Noise engine: noise level (0 = measured on every frame), colour blend, keep detail (how much fine texture the filter protects), search range (0 = automatic).
 - Temporal engine: motion range (up to 3 px between frames) and ghost guard.
 - Upscaler: edge focus. Detail engine: sharpen size, halo guard, deblur size, clarity size.
 - Tone engine: black point, white point, midtones and skin guard (a final levels pass). Grain engine: grain size.
 
 "Reset fine-tuning" puts those back to their defaults without touching the main sliders.
 
-What it does, on the GPU, before the picture is scaled to the canvas:
+What it does, on the GPU, before the picture is scaled to the canvas. The rule throughout: only remove what can be shown
+to be noise, and emphasise the rest.
 
-- **Noise**: patch-based (non-local means) denoise in luma and colour, so flat areas and noise smooth out while edges and texture keep their shape.
-- **Temporal noise**: searches the previous cleaned frame for where each pixel moved, so slow pans and moving subjects still get averaged over time without ghosting (playback and export).
-- **Blocking** and **Banding**: hides the 8x8 block grid of compressed video and smooths gradients.
-- **Upscale**: edge-directed scaling up to 4x. It never goes past the size the clip is shown at, so the preview stays fast and export uses the full output size.
-- **Sharpen**, **Deblur** and **Clarity**: contrast-adaptive sharpening with a halo limit, a stronger deblur for soft footage, and local contrast.
-- **Lift shadows**, **Highlights** and **Vibrance**: light recovery against a smooth base layer, and saturation that protects skin tones.
-- **Film grain**: fine grain to stop heavily cleaned footage from looking plastic.
+- **Texture**: splits brightness into fine, medium and coarse detail and amplifies each. Faint texture (skin, fabric, hair,
+  stone, foliage) gets the most, strong edges less so they don't grow halos, and differences within the noise level nothing.
+- **Noise**: the noise level is measured from the picture itself (noise halves when pixels are averaged in 2x2 blocks,
+  texture does not). Patch-based (non-local means) denoise then removes that much and no more, and hands back whatever varies
+  more than noise can. Footage with no measurable noise is left alone.
+- **Temporal noise**: areas that haven't moved are averaged over time, which cleans without softening texture; moving areas
+  are tracked to a fraction of a pixel first (playback and export).
+- **Blocking** and **Banding**: smooth the 8x8 block steps of compressed video and the bands in flat gradients, only where
+  the picture is flat, never across texture.
+- **Upscale**: up to 4x, edge-directed along real edges and even elsewhere, so texture isn't smeared into streaks. It never
+  goes past the size the clip is shown at, so the preview stays fast and export uses the full output size.
+- **Sharpen**, **Deblur** and **Clarity**: contrast-adaptive sharpening with a halo limit, a stronger deblur for soft footage,
+  and local contrast. The sharpeners skip differences that are only noise.
+- **Lift shadows**, **Highlights** and **Vibrance**: light recovery against a smooth base layer, and saturation that protects
+  skin tones.
+- **Film grain**: optional fine grain for a film look.
 
-On test pictures with known noise this raised accuracy by roughly 10 dB (a clean picture is the reference). It is classical image processing,
-not a neural network: it cleans, sharpens and enlarges real detail but does not invent new detail, so very small or badly damaged footage
-improves a lot without becoming native 4K. Everything runs locally and needs WebGL 2, the same as the rest of the editor.
+It is classical image processing, not a neural network: it cleans, sharpens, enlarges and emphasises the detail that is
+there but does not invent new detail, so very small or badly damaged footage improves a lot without becoming native 4K. The
+noise measure is deliberately careful: grain as fine as the noise itself (sand, gravel) can read as either, and it errs towards
+keeping it. If some noise is left over, raise **Noise level** in the Pro fine-tuning. Everything runs locally and needs WebGL 2,
+the same as the rest of the editor.
 
 ## Build the Windows app
 

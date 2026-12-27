@@ -9,7 +9,7 @@ import { enhanceValues } from '../core/catalog';
 // Everything is plain signal processing on the frames' pixels; nothing leaves the computer.
 
 export interface FrameStats {
-  noise: number;      // noise standard deviation per colour channel, 0..255
+  noise: number;      // noise standard deviation of brightness, in 0..255 levels
   blur: number;       // typical width of strong edges in pixels (about 1.5 = crisp, 4+ = soft)
   blocks: number;     // 0..1, how visible the 8x8 compression grid is
   p1: number; p5: number; p50: number; p95: number; p99: number;   // brightness percentiles, 0..1
@@ -24,8 +24,77 @@ export interface EnhanceReport extends FrameStats { frames: number; srcW: number
 const median = (a: number[]) => { if (!a.length) return 0; const s = [...a].sort((x, y) => x - y); return s[s.length >> 1]; };
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-/** Measure one frame. The canvas can be any size; analysis works on at most a 960x540 window of it at full detail. */
-export function analyzeCanvas(src: CanvasImageSource & { width: number; height: number }): FrameStats {
+// ---- noise ------------------------------------------------------------------------------------------------------------------
+// The same measure the renderer takes on the GPU (FRAG_ENH_NZT / NZR): tiles spread over the whole frame, at full size.
+const TX = 32, TY = 18, NS = 8;                     // tiles across and down, samples per tile side
+
+/** Brightness at the sample points of every tile, the noise-detecting response there at full size and on 2x2 averages. */
+export function sampleTiles(src: CanvasImageSource & { width: number; height: number }) {
+  const W = src.width, H = src.height;
+  const tw = W / TX, th = H / TY, sp = clamp(Math.floor(Math.min(tw, th) / NS), 2, 6);
+  const y = new Float32Array(TX * TY * NS * NS), f = new Float32Array(TX * TY), c = new Float32Array(TX * TY), mean = new Float32Array(TX * TY);
+  const rows = Math.min(H, NS * sp + 10);
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = rows;
+  const g = cv.getContext('2d', { willReadFrequently: true })!;
+  const L = new Float32Array(W * rows);
+  for (let ty = 0; ty < TY; ty++) {                  // one strip per row of tiles, so big pictures don't need a full-size read
+    const top = clamp(Math.floor((ty + 0.5) * th - rows / 2), 0, H - rows);
+    g.drawImage(src, 0, top, W, rows, 0, 0, W, rows);
+    const d = g.getImageData(0, 0, W, rows).data;
+    for (let i = 0, j = 0; i < L.length; i++, j += 4) L[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
+    for (let tx = 0; tx < TX; tx++) {
+      const t = ty * TX + tx; let sf = 0, sc = 0, sm = 0;
+      for (let j = 0; j < NS; j++) for (let i = 0; i < NS; i++) {
+        const px = clamp(Math.floor((tx + 0.5) * tw + (i - (NS - 1) / 2) * sp), 2, Math.max(2, W - 5));
+        const py = clamp(Math.floor((ty + 0.5) * th + (j - (NS - 1) / 2) * sp) - top, 2, Math.max(2, rows - 5));
+        const at = (x: number, yy: number) => L[yy * W + x] ?? 0;
+        const avg = (x: number, yy: number) => (at(x, yy) + at(x + 1, yy) + at(x, yy + 1) + at(x + 1, yy + 1)) * 0.25;
+        const lap = (v: (x: number, yy: number) => number, s: number) =>
+          Math.abs(v(px - s, py - s) - 2 * v(px, py - s) + v(px + s, py - s) - 2 * v(px - s, py) + 4 * v(px, py) - 2 * v(px + s, py) + v(px - s, py + s) - 2 * v(px, py + s) + v(px + s, py + s));
+        sf += lap(at, 1); sc += lap(avg, 2);
+        const v = at(px, py); y[t * NS * NS + j * NS + i] = v; sm += v;
+      }
+      const K = Math.sqrt(Math.PI / 2) / 6 / (NS * NS);
+      f[t] = sf * K; c[t] = sc * K; mean[t] = sm / (NS * NS);
+    }
+  }
+  return { y, f, c, mean };
+}
+export type Tiles = ReturnType<typeof sampleTiles>;
+const usable = (t: Tiles, i: number) => t.mean[i] >= 9 && t.mean[i] <= 246;        // black bars and clipped areas say nothing
+
+/** Noise from one frame: over the quietest tiles, the part of the fine-scale energy that averaging 2x2 removes. */
+export function spatialNoise(t: Tiles): number {
+  const ok: number[] = [];
+  for (let i = 0; i < t.f.length; i++) if (usable(t, i)) ok.push(i);
+  if (!ok.length) return 0;
+  ok.sort((a, b) => t.f[a] - t.f[b]);
+  const quiet = ok.slice(0, Math.max(1, Math.floor(ok.length * 0.15)));
+  let f2 = 0, c2 = 0;
+  for (const i of quiet) { f2 += t.f[i] ** 2; c2 += t.c[i] ** 2; }
+  return Math.sqrt(Math.max(0, f2 - c2) / quiet.length / 0.75) * 1.2;
+}
+
+/** Fine texture can look like noise in a single frame, but texture stays put between frames while noise does not. So with a
+ *  neighbouring frame, the still areas put a ceiling on the estimate. Repeated (identical) frames tell us nothing. */
+export function frameNoise(a: Tiles, b?: Tiles): number {
+  const s = spatialNoise(a);
+  if (!b || b.y.length !== a.y.length) return s;
+  const diffs: number[] = [];
+  for (let i = 0; i < a.f.length; i++) {
+    if (!usable(a, i)) continue;
+    let d = 0; for (let k = i * NS * NS; k < (i + 1) * NS * NS; k++) d += Math.abs(a.y[k] - b.y[k]);
+    diffs.push(d / (NS * NS));
+  }
+  diffs.sort((x, y) => x - y);
+  if (!diffs.length || diffs[diffs.length >> 1] < 0.05) return s;
+  const still = diffs[Math.floor(diffs.length * 0.2)] * Math.sqrt(Math.PI / 2) / Math.SQRT2;
+  return Math.min(s, Math.max(still * 1.5, s * 0.3));
+}
+
+/** Measure one frame. The canvas can be any size; softness and blocking are measured on a 960x540 window at full detail,
+ *  noise on tiles spread over the whole picture. */
+export function analyzeCanvas(src: CanvasImageSource & { width: number; height: number }): FrameStats & { tiles: Tiles } {
   const fw = src.width, fh = src.height;
   // fine-detail window (noise, softness, blocking need real pixels)
   const cw = Math.min(fw, 960), ch = Math.min(fh, 540);
@@ -38,22 +107,8 @@ export function analyzeCanvas(src: CanvasImageSource & { width: number; height: 
   const Y = new Float32Array(N);
   for (let i = 0, j = 0; i < N; i++, j += 4) Y[i] = 0.299 * d1[j] + 0.587 * d1[j + 1] + 0.114 * d1[j + 2];
 
-  // ---- noise: Immerkaer's Laplacian-difference estimate, taken over the quietest blocks so texture doesn't count as noise
-  const blk = 16, bw = Math.floor((cw - 2) / blk), bh = Math.floor((ch - 2) / blk);
-  const means: number[] = [];
-  for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
-    let s = 0, n = 0;
-    for (let y = 1 + by * blk; y < 1 + (by + 1) * blk; y++) for (let x = 1 + bx * blk; x < 1 + (bx + 1) * blk; x++) {
-      const i = y * cw + x;
-      const r = Y[i - cw - 1] - 2 * Y[i - cw] + Y[i - cw + 1] - 2 * Y[i - 1] + 4 * Y[i] - 2 * Y[i + 1] + Y[i + cw - 1] - 2 * Y[i + cw] + Y[i + cw + 1];
-      s += Math.abs(r); n++;
-    }
-    means.push(s / n);
-  }
-  means.sort((a, b) => a - b);
-  const quiet = means.slice(0, Math.max(1, Math.floor(means.length * 0.2)));
-  const lapMean = quiet.reduce((a, b) => a + b, 0) / quiet.length;
-  const noise = (Math.sqrt(Math.PI / 2) * lapMean) / 6;       // luma noise std
+  const tiles = sampleTiles(src);
+  const noise = spatialNoise(tiles);
 
   // ---- softness: width of the strongest edges (distance over which a step changes), measured on a lightly smoothed copy
   const S = new Float32Array(N);
@@ -119,7 +174,7 @@ export function analyzeCanvas(src: CanvasImageSource & { width: number; height: 
   const cast = mn > M * 0.05 ? clamp(mr / Math.max(mb, 1) - 1, -0.5, 0.5) : 0;
   const tint = mn > M * 0.05 ? clamp(((mr + mb) * 0.5) / Math.max(mg, 1) - 1, -0.5, 0.5) : 0;
   return {
-    noise: noise * 1.2,   // luma noise std -> per-channel std (camera noise is partly colour noise the luma measure misses)
+    noise, tiles,
     blur, blocks, p1: pct(0.01), p5: pct(0.05), p50: pct(0.5), p95: pct(0.95), p99: pct(0.99),
     dark: dark / M, bright: bright / M, sat: satN ? satSum / satN : 0, cast, tint, w: cw, h: ch,
   };
@@ -152,9 +207,17 @@ export async function analyzeClip(clip: Clip, frames = 5): Promise<EnhanceReport
     const first = await track.getFirstTimestamp();
     const spd = Math.max(0.05, store.val(clip, 'spd') || 1);
     const span = Math.max(0.05, Math.min(clip.dur * spd, rt.ref.dur - clip.src));
-    const sink = new CanvasSink(track, { width: Math.min(track.displayWidth, 1280) });
-    const ts = Array.from({ length: frames }, (_, i) => Math.max(first, first + Math.min(rt.ref.dur - 0.05, clip.src + ((i + 0.5) * span) / frames)));
-    for await (const w of sink.canvasesAtTimestamps(ts)) if (w) stats.push(analyzeCanvas(w.canvas as HTMLCanvasElement));
+    const sink = new CanvasSink(track);             // full size: shrinking the picture would hide noise and the block grid
+    const ts: number[] = [];
+    for (let i = 0; i < frames; i++) {
+      const at = Math.max(first, first + Math.min(rt.ref.dur - 0.05, clip.src + ((i + 0.5) * span) / frames));
+      ts.push(at, at + 0.043);                      // each sample and the frame after it
+    }
+    let n = 0, head: (FrameStats & { tiles: Tiles }) | null = null;
+    for await (const w of sink.canvasesAtTimestamps(ts)) {
+      if (n++ % 2 === 0) { head = w ? analyzeCanvas(w.canvas as HTMLCanvasElement) : null; if (head) stats.push(head); }
+      else if (head && w) head.noise = frameNoise(head.tiles, sampleTiles(w.canvas as HTMLCanvasElement));
+    }
     if (!stats.length) throw new Error('No frames could be read from this clip');
     return merge(stats, track.displayWidth, track.displayHeight);
   } finally { try { input.dispose(); } catch { /* ignore */ } }
@@ -170,24 +233,26 @@ export interface EnhancePlan {
 export function planEnhance(r: EnhanceReport, opts: { video: boolean; show: number; hasGrade: boolean }): EnhancePlan {
   const notes: string[] = [];
   const p: Record<string, number> = {};
-  // noise
+  // noise: the measured level goes into the settings, so the filter removes that much and no more
   const sig = r.noise;
-  p.den = sig < 1.6 ? 0 : clamp(sig / 27, 0.06, 0.95);
-  if (sig >= 12) notes.push('heavy noise'); else if (sig >= 5) notes.push('visible noise'); else if (sig >= 2.5) notes.push('light noise');
-  p.tmp = opts.video ? clamp(0.2 + p.den * 0.55, 0.2, 0.7) : 0;
+  const noisy = sig >= 1.2;
+  p.den = noisy ? clamp(0.3 + sig / 25, 0.35, 0.8) : 0;
+  p.nlv = noisy ? Math.min(40, Math.round(sig * 2) / 2) : 0;
+  if (sig >= 9) notes.push('heavy noise'); else if (sig >= 4) notes.push('visible noise'); else if (noisy) notes.push('light noise');
+  p.tmp = opts.video && noisy ? clamp(0.3 + sig / 30, 0.35, 0.65) : 0;
   // compression
   p.deb = clamp(r.blocks * 1.1, 0, 0.85);
-  p.ban = clamp(0.08 + r.blocks * 0.4, 0.08, 0.45);
+  p.ban = clamp(0.1 + r.blocks * 0.4, 0.1, 0.45);
   if (r.blocks > 0.5) notes.push('strong compression blocking'); else if (r.blocks > 0.2) notes.push('some compression blocking');
   // resolution
   const up = opts.show >= 1.2 ? Math.min(4, Math.ceil(opts.show * 4 - 0.05) / 4) : 1;
   p.scale = up;
   if (up > 1) notes.push(`shown ${up.toFixed(up % 1 ? 2 : 0)}× larger than the file`);
-  // sharpness
+  // texture and sharpness: soft or enlarged footage gets more help, noisy or blocky footage a gentler hand
   const soft = clamp((r.blur - 1.9) / 2.1, 0, 1);
-  const calm = 1 - clamp(sig / 14, 0, 0.6);
-  p.det = clamp((0.25 + 0.3 * soft) * calm + (up > 1 ? 0.1 : 0), 0.1, 0.6);
-  p.dbl = clamp(soft * 0.6, 0, 0.6) * (sig < 7 ? 1 : 0.5);
+  p.tex = clamp(0.35 + 0.15 * soft + (up > 1 ? 0.1 : 0) - sig / 60 - r.blocks * 0.2, 0.15, 0.6);
+  p.det = clamp(0.06 + 0.12 * soft - sig / 100, 0.02, 0.2);
+  p.dbl = clamp(soft * 0.3, 0, 0.3) * (sig < 7 ? 1 : 0.5);
   if (r.blur > 3.2) notes.push('soft focus'); else if (r.blur > 2.4) notes.push('slightly soft');
   // light
   const range = r.p99 - r.p1;
@@ -198,7 +263,7 @@ export function planEnhance(r: EnhanceReport, opts: { video: boolean; show: numb
   if (r.dark > 0.25) notes.push('deep shadows'); if (r.bright > 0.06) notes.push('bright highlights');
   p.vib = r.sat < 0.22 ? 0.4 : r.sat < 0.35 ? 0.3 : 0.2;
   if (r.sat < 0.15) notes.push('flat colour');
-  p.gra = p.den > 0.35 ? 0.12 : 0;
+  p.gra = 0;                                                      // texture is kept, so there is no plastic look to hide
   // gentle correction of the clip's own grade, only when nothing has been graded yet
   const colour: Record<string, number> = {};
   if (!opts.hasGrade) {

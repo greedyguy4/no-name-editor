@@ -1,10 +1,10 @@
-import { VERT_LAYER, VERT_FULL, FRAG_LAYER, FRAG_FAST, FRAG_COPY, FRAG_ENH_DEN, FRAG_ENH_UP, FRAG_ENH_DOWN, FRAG_ENH_GAUSS, FRAG_ENH_FIN, genSource } from './shaders';
+import { VERT_LAYER, VERT_FULL, FRAG_LAYER, FRAG_FAST, FRAG_COPY, FRAG_ENH_NZT, FRAG_ENH_NZR, FRAG_ENH_DEB, FRAG_ENH_DEN, FRAG_ENH_UP, FRAG_ENH_BLUR, FRAG_ENH_DOWN, FRAG_ENH_GAUSS, FRAG_ENH_FIN, genSource } from './shaders';
 
 export type UVal = number | number[];
 
-/** Quality enhancer settings for one layer (see ENHANCE in the catalog). `t` is the clip-local time of this frame. */
-/** Quality enhancer settings for one layer: the values of ENHANCE in the catalog by key, plus the clip-local time of this frame. */
-export interface EnhParams { v: Record<string, number>; t: number; dt: number }
+/** Quality enhancer settings for one layer: the values of ENHANCE in the catalog by key, plus the clip-local time of this frame.
+ *  `ratio` is the size of the decoded picture against the original file (below 1 for preview copies, which carry less noise). */
+export interface EnhParams { v: Record<string, number>; t: number; dt: number; ratio?: number }
 
 export interface GPULayer {
   kind: 'tex' | 'gen' | 'adjust';
@@ -69,7 +69,7 @@ export class Compositor {
   private frame = 0;
   private pw = 1; private ph = 1;
   private wantFloat: boolean;
-  private enhP: { den: Prog; up: Prog; down: Prog; gauss: Prog; fin: Prog } | null = null;
+  private enhP: Record<'nzt' | 'nzr' | 'deb' | 'den' | 'up' | 'blur' | 'down' | 'gauss' | 'fin', Prog> | null = null;
   private enhFailed = false;
   private enhT = new Map<string, Target>();      // scratch targets for the enhance passes, by role
   private enhS = new Map<string, EnhState>();    // temporal history per enhanced layer
@@ -248,53 +248,76 @@ export class Compositor {
   }
 
   // ----------------------------------------------------------------- enhance
-  private scratch(role: string, w: number, h: number): Target {
+  private scratch(role: string, w: number, h: number, float = this.wantFloat && this.floatOK): Target {
     let t = this.enhT.get(role);
-    if (!t || t.w !== w || t.h !== h) { this.freeTarget(t); t = this.target(w, h, this.wantFloat && this.floatOK); this.enhT.set(role, t); }
+    if (!t || t.w !== w || t.h !== h) { this.freeTarget(t); t = this.target(w, h, float); this.enhT.set(role, t); }
     return t;
   }
 
   /**
-   * Clean-up (denoise, temporal) → edge-directed upscale → smooth base layer → deband / deblur / sharpen / light / clarity /
-   * vibrance / grain, each only when needed. Returns the enhanced picture, or null when nothing has to change. The upscale
-   * stops at the size the layer is shown at in this output, so a 4x setting on a small preview costs nothing extra.
+   * Noise estimate → deblock → noise-guided denoise (+ temporal) → edge-directed upscale → detail
+   * pyramid → deband / deblur / sharpen / texture / light / clarity / vibrance / grain, each only when needed. Returns the
+   * enhanced picture, or null when nothing has to change. The upscale stops at the size the layer is shown at in this
+   * output, so a 4x setting on a small preview costs nothing extra.
    */
   private enhance(L: GPULayer, e: TexEntry): { tex: WebGLTexture; w: number; h: number } | null {
     if (this.enhFailed) return null;
     const gl = this.gl;
     if (!this.enhP) {
       try {
+        const mk = (fs: string) => this.program(VERT_FULL, fs);
         this.enhP = {
-          den: this.program(VERT_FULL, FRAG_ENH_DEN), up: this.program(VERT_FULL, FRAG_ENH_UP), down: this.program(VERT_FULL, FRAG_ENH_DOWN),
-          gauss: this.program(VERT_FULL, FRAG_ENH_GAUSS), fin: this.program(VERT_FULL, FRAG_ENH_FIN),
+          nzt: mk(FRAG_ENH_NZT), nzr: mk(FRAG_ENH_NZR), deb: mk(FRAG_ENH_DEB), den: mk(FRAG_ENH_DEN), up: mk(FRAG_ENH_UP),
+          blur: mk(FRAG_ENH_BLUR), down: mk(FRAG_ENH_DOWN), gauss: mk(FRAG_ENH_GAUSS), fin: mk(FRAG_ENH_FIN),
         };
       } catch (err) { console.error('enhance shaders', err); this.enhFailed = true; return null; }
     }
     const P = L.enh!; const draft = this.draft;
     const V = P.v, amt = V.amt ?? 1;
     const W0 = e.w, H0 = e.h;
-    const S = (x: number) => Math.min(2, Math.max(0, x * amt));          // every strength is scaled by the master slider and capped at 2
+    const S = (x: number) => Math.min(2, Math.max(0, (x || 0) * amt));   // every strength is scaled by the master slider and capped at 2
     const den = S(V.den), tmp = draft ? 0 : S(V.tmp), deb = S(V.deb);
-    const det = S(V.det), ban = S(V.ban), dbl = S(V.dbl), vib = S(V.vib);
+    const det = S(V.det), ban = S(V.ban), dbl = S(V.dbl), vib = S(V.vib), tex = draft ? 0 : S(V.tex);
     const clr = draft ? 0 : S(V.clr), shd = draft ? 0 : S(V.shd), hil = draft ? 0 : S(V.hil), gra = S(V.gra);
     const lev = V.blk > 0.0005 || V.wht < 0.9995 || Math.abs(V.gam) > 0.001;
-    const needDen = den > 0.001 || tmp > 0.001 || deb > 0.001;
+    const needDen = den > 0.001 || tmp > 0.001;
     const needBase = clr > 0.001 || shd > 0.001 || hil > 0.001;
-    const needFin = needBase || lev || det > 0.001 || ban > 0.001 || dbl > 0.001 || vib > 0.001 || gra > 0.001;
+    const needFin = needBase || lev || det > 0.001 || tex > 0.001 || ban > 0.001 || dbl > 0.001 || vib > 0.001 || gra > 0.001;
     // Layer sizes are in project pixels; the picture is drawn into a canvas that may be smaller (preview) or equal (export).
     const k = this.W / Math.max(1, this.pw);
-    let s = draft ? 1 : Math.max(1, Math.min(V.scale, Math.max(Math.abs(L.sw) * k / W0, Math.abs(L.sh) * k / H0)));
+    const show = Math.max(Math.abs(L.sw) * k / W0, Math.abs(L.sh) * k / H0);
+    let s = draft ? 1 : Math.max(1, Math.min(V.scale, show));
     s = Math.max(1, Math.min(s, Math.min(this.maxTex, 8192) / Math.max(W0, H0), Math.sqrt(16_777_216 / (W0 * H0))));
     const up = s > 1.02;
     const ow = up ? Math.round(W0 * s) : W0, oh = up ? Math.round(H0 * s) : H0;
-    if (!needDen && !up && !needFin) return null;
+    if (!needDen && deb <= 0.001 && !up && !needFin) return null;
 
     const f = this.wantFloat && this.floatOK;
     const pr = this.enhP;
     const bind = (t: Target) => { gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo); gl.viewport(0, 0, t.w, t.h); };
+    const use = (p: Prog, inputs: [string, WebGLTexture][]) => {
+      gl.useProgram(p.p);
+      inputs.forEach(([name, tx], i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, tx); this.setU(p, name, i); });
+      gl.activeTexture(gl.TEXTURE0);
+    };
     gl.disable(gl.BLEND);
     let stage: { tex: WebGLTexture; w: number; h: number } = { tex: e.t, w: W0, h: H0 };
 
+    // Noise level: taken from Auto Enhance (or set by hand) when there is one, otherwise measured on this frame.
+    const sigma = V.nlv > 0 ? (V.nlv / 255) * Math.min(1, P.ratio ?? 1) : -1;
+    let nz: WebGLTexture = this.dummy2d;
+    if (sigma < 0 && (needDen || det > 0.001 || dbl > 0.001 || tex > 0.001 || ban > 0.001)) {
+      const tiles = this.scratch('nzt', 32, 18), one = this.scratch('nzr', 1, 1);
+      bind(tiles); use(pr.nzt, [['uTex', e.t]]); this.setU(pr.nzt, 'uGrid', [32, 18]); this.drawQuad();
+      bind(one); use(pr.nzr, [['uTex', tiles.tex]]); this.drawQuad();
+      nz = one.tex;
+    }
+
+    if (deb > 0.001) {
+      const dst = this.scratch('k', W0, H0);
+      bind(dst); use(pr.deb, [['uTex', stage.tex]]); this.setU(pr.deb, 'uDeb', deb); this.drawQuad();
+      stage = { tex: dst.tex, w: W0, h: H0 };
+    }
     if (needDen) {
       let dst: Target; let prev: Target | null = null;
       if (tmp > 0.001) {
@@ -313,13 +336,10 @@ export class Compositor {
         st.t = P.t; st.hasCur = true;
       } else dst = this.scratch('d', W0, H0);
       bind(dst);
-      gl.useProgram(pr.den.p);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, e.t);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, prev ? prev.tex : this.dummy2d);
-      this.setU(pr.den, 'uTex', 0); this.setU(pr.den, 'uPrev', 1);
-      this.setU(pr.den, 'uDen', den); this.setU(pr.den, 'uTmp', tmp); this.setU(pr.den, 'uDeb', deb);
+      use(pr.den, [['uTex', stage.tex], ['uPrev', prev ? prev.tex : this.dummy2d], ['uNz', nz]]);
+      this.setU(pr.den, 'uSigma', sigma); this.setU(pr.den, 'uDen', den); this.setU(pr.den, 'uTmp', tmp);
       this.setU(pr.den, 'uHasPrev', prev ? 1 : 0);
-      this.setU(pr.den, 'uR', draft ? 1 : V.nsr >= 1 ? Math.min(4, Math.round(V.nsr)) : den > 0.55 ? 3 : 2);   // how far to look for matching patches
+      this.setU(pr.den, 'uR', draft ? 1 : V.nsr >= 1 ? Math.min(4, Math.round(V.nsr)) : 0);              // search radius, 0 = the shader picks
       this.setU(pr.den, 'uSR', draft ? 0 : Math.round(V.tmr));                                          // how far a pixel may have moved between frames
       this.setU(pr.den, 'uDnc', Math.max(0.5, V.dnc)); this.setU(pr.den, 'uDpr', V.dpr); this.setU(pr.den, 'uTgd', V.tgd);
       this.drawQuad();
@@ -327,10 +347,8 @@ export class Compositor {
     }
     if (up) {
       const dst = this.scratch('u', ow, oh);
-      bind(dst);
-      gl.useProgram(pr.up.p);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stage.tex);
-      this.setU(pr.up, 'uTex', 0); this.setU(pr.up, 'uSrc', [W0, H0]); this.setU(pr.up, 'uOut', [ow, oh]); this.setU(pr.up, 'uUps', V.ups);
+      bind(dst); use(pr.up, [['uTex', stage.tex]]);
+      this.setU(pr.up, 'uSrc', [W0, H0]); this.setU(pr.up, 'uOut', [ow, oh]); this.setU(pr.up, 'uUps', V.ups);
       this.drawQuad();
       stage = { tex: dst.tex, w: ow, h: oh };
     }
@@ -340,25 +358,33 @@ export class Compositor {
         // A smooth copy at a quarter of the size: the picture's large-scale light, which light recovery and clarity work against.
         const qw = Math.max(2, Math.ceil(stage.w / 4)), qh = Math.max(2, Math.ceil(stage.h / 4));
         const q0 = this.scratch('q0', qw, qh), q1 = this.scratch('q1', qw, qh);
-        bind(q0);
-        gl.useProgram(pr.down.p);
-        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stage.tex);
-        this.setU(pr.down, 'uTex', 0);
-        this.drawQuad();
+        bind(q0); use(pr.down, [['uTex', stage.tex]]); this.drawQuad();
         const sig = Math.max(1.5, Math.min(8, 0.016 * Math.min(qw, qh) * (0.4 + 1.2 * V.clz)));
         const rad = Math.min(24, Math.ceil(sig * 3));
-        gl.useProgram(pr.gauss.p);
-        this.setU(pr.gauss, 'uTex', 0); this.setU(pr.gauss, 'uSig', sig); this.setU(pr.gauss, 'uRad', rad);
-        bind(q1); gl.bindTexture(gl.TEXTURE_2D, q0.tex); this.setU(pr.gauss, 'uDir', [1, 0]); this.drawQuad();
-        bind(q0); gl.bindTexture(gl.TEXTURE_2D, q1.tex); this.setU(pr.gauss, 'uDir', [0, 1]); this.drawQuad();
+        bind(q1); use(pr.gauss, [['uTex', q0.tex]]); this.setU(pr.gauss, 'uSig', sig); this.setU(pr.gauss, 'uRad', rad);
+        this.setU(pr.gauss, 'uDir', [1, 0]); this.drawQuad();
+        bind(q0); use(pr.gauss, [['uTex', q1.tex]]); this.setU(pr.gauss, 'uDir', [0, 1]); this.drawQuad();
         base = q0.tex;
+      }
+      const levels: WebGLTexture[] = [this.dummy2d, this.dummy2d, this.dummy2d];
+      if (tex > 0.001) {
+        // Detail pyramid. An enlarged picture has no detail at 1 px, and one that ends up smaller than this stage won't show
+        // it, so the pyramid is built at that coarser size: what gets emphasised is texture that exists and can be seen.
+        const step = Math.max(1, (stage.w / W0) * 0.7, Math.min(3, stage.w / W0 / Math.max(show, 1e-3)));
+        let from = stage.tex;
+        for (let i = 0; i < 3; i++) {
+          const pw = Math.max(2, Math.round(stage.w / step)), ph = Math.max(2, Math.round(stage.h / step));
+          const dst = this.scratch('b' + i, pw, ph, false);   // brightness is packed in two channels: 8-bit is enough
+          bind(dst); use(pr.blur, [['uTex', from]]);
+          this.setU(pr.blur, 'uOut', [pw, ph]); this.setU(pr.blur, 'uStep', 1 << i); this.setU(pr.blur, 'uFirst', i === 0 ? 1 : 0);
+          this.drawQuad();
+          from = levels[i] = dst.tex;
+        }
       }
       const dst = this.scratch('f', stage.w, stage.h);
       bind(dst);
-      gl.useProgram(pr.fin.p);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, stage.tex);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, base);
-      this.setU(pr.fin, 'uTex', 0); this.setU(pr.fin, 'uBase', 1);
+      use(pr.fin, [['uTex', stage.tex], ['uBase', base], ['uB1', levels[0]], ['uB2', levels[1]], ['uB3', levels[2]], ['uNz', nz]]);
+      this.setU(pr.fin, 'uSigma', sigma); this.setU(pr.fin, 'uDen', den); this.setU(pr.fin, 'uTxt', tex); this.setU(pr.fin, 'uUp', stage.w / W0);
       this.setU(pr.fin, 'uDet', det); this.setU(pr.fin, 'uBan', ban); this.setU(pr.fin, 'uDbl', dbl);
       this.setU(pr.fin, 'uClr', clr); this.setU(pr.fin, 'uShd', shd); this.setU(pr.fin, 'uHil', hil);
       this.setU(pr.fin, 'uVib', vib); this.setU(pr.fin, 'uGra', gra);
