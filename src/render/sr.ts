@@ -1,9 +1,11 @@
 // The neural upscaler: a small convolutional network that doubles the picture, run as ordinary WebGL 2 fragment passes so
 // it works the same in WebView2 (Windows, Direct3D), WebKitGTK (Linux) and the Android System WebView.
 //
-// It works on brightness only. Each pass is one 3x3 layer over `channels` feature maps, four to a texture, written together
-// through multiple render targets. The last layer gives, for every source pixel, the corrections for the four pixels it
-// turns into; they are added to a bicubic (Catmull-Rom) enlargement of the colour picture.
+// It works on brightness only. Each pass computes four feature maps of one 3x3 layer into one texture; a layer takes
+// channels / 4 passes. One output per pass is deliberate: writing several at once (multiple render targets) came out with
+// the outputs swapped on Android's emulator GPU layer, which silently scrambles the network.
+// The last layer gives, for every source pixel, the corrections for the four pixels it turns into; they are added to a
+// bicubic (Catmull-Rom) enlargement of the colour picture.
 //
 // The weights are written into the shader source as constants: a layer has more of them than a phone GPU is guaranteed to
 // hold as uniforms. There are no loops in the layer passes, so no compiler has anything to unroll.
@@ -11,8 +13,8 @@
 export interface SrModel { channels: number; middle: number; data: string }
 
 export interface SrShaders {
-  /** One fragment shader per layer, in order. Inputs are samplers uX0.., outputs are colour attachments 0... */
-  layers: { src: string; inputs: number; outputs: number }[];
+  /** Per layer, in order: one fragment shader for each four channels it produces. Its inputs are samplers uX0.. */
+  layers: { passes: string[]; inputs: number }[];
 }
 
 const num = (x: number) => x.toExponential(6);
@@ -26,41 +28,32 @@ function decode(data: string): Float32Array {
 }
 
 /**
- * Source of one layer. `w` is [out][in][3][3], `b` the bias per output channel and `a` the slope each channel keeps for
- * negative values (absent in the last layer). With one input channel the layer reads brightness from the picture itself.
+ * Source of one pass: output channels o*4 .. o*4+3 of a layer. `w` is [out][in][3][3], `b` the bias per output channel and
+ * `a` the slope each channel keeps for negative values (absent in the last layer). With one input channel the layer reads
+ * brightness from the picture itself.
  */
-function layerShader(w: Float32Array, b: Float32Array, a: Float32Array | null, inCh: number, outCh: number) {
+function passShader(w: Float32Array, b: Float32Array, a: Float32Array | null, inCh: number, o: number) {
   const first = inCh === 1;
-  const inputs = first ? 1 : inCh / 4, outputs = outCh / 4;
-  const at = (o: number, i: number, ky: number, kx: number) => w[((o * inCh + i) * 3 + ky) * 3 + kx];
+  const inputs = first ? 1 : inCh / 4;
+  const at = (out: number, i: number, ky: number, kx: number) => w[((out * inCh + i) * 3 + ky) * 3 + kx];
   const s: string[] = ['#version 300 es', 'precision highp float;', 'precision highp int;'];
   for (let i = 0; i < inputs; i++) s.push(`uniform highp sampler2D uX${i};`);
-  for (let o = 0; o < outputs; o++) s.push(`layout(location = ${o}) out vec4 o${o};`);
-  s.push('void main(){', '  ivec2 p = ivec2(gl_FragCoord.xy), m = textureSize(uX0, 0) - 1, q;');
-  for (let o = 0; o < outputs; o++) s.push(`  vec4 r${o} = ${vec4(b, o * 4)};`);
-  if (first) s.push('  float v;');
-  else for (let i = 0; i < inputs; i++) s.push(`  vec4 x${i};`);
+  s.push('out vec4 oF;', 'void main(){', '  ivec2 p = ivec2(gl_FragCoord.xy), m = textureSize(uX0, 0) - 1, q;', `  vec4 r = ${vec4(b, o * 4)};`);
   for (let ky = 0; ky < 3; ky++) for (let kx = 0; kx < 3; kx++) {
     s.push(`  q = clamp(p + ivec2(${kx - 1}, ${ky - 1}), ivec2(0), m);`);
     if (first) {
-      s.push('  v = dot(texelFetch(uX0, q, 0).rgb, vec3(0.299, 0.587, 0.114)) - 0.5;');
-      for (let o = 0; o < outputs; o++) s.push(`  r${o} += vec4(${[0, 1, 2, 3].map(r => num(at(o * 4 + r, 0, ky, kx))).join(',')})*v;`);
+      const v = [0, 1, 2, 3].map(c => num(at(o * 4 + c, 0, ky, kx))).join(',');
+      s.push(`  r += vec4(${v})*(dot(texelFetch(uX0, q, 0).rgb, vec3(0.299, 0.587, 0.114)) - 0.5);`);
       continue;
     }
-    for (let i = 0; i < inputs; i++) s.push(`  x${i} = texelFetch(uX${i}, q, 0);`);
-    for (let o = 0; o < outputs; o++) {
-      const terms: string[] = [];
-      for (let i = 0; i < inputs; i++) {
-        const m: string[] = [];                                             // a mat4 is filled column by column: input first
-        for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) m.push(num(at(o * 4 + r, i * 4 + c, ky, kx)));
-        terms.push(`mat4(${m.join(',')})*x${i}`);
-      }
-      s.push(`  r${o} += ${terms.join(' + ')};`);
+    for (let i = 0; i < inputs; i++) {
+      const mat: string[] = [];                                             // a mat4 is filled column by column: input first
+      for (let c = 0; c < 4; c++) for (let row = 0; row < 4; row++) mat.push(num(at(o * 4 + row, i * 4 + c, ky, kx)));
+      s.push(`  r += mat4(${mat.join(',')})*texelFetch(uX${i}, q, 0);`);
     }
   }
-  for (let o = 0; o < outputs; o++) s.push(a ? `  o${o} = max(r${o}, 0.0) + ${vec4(a, o * 4)}*min(r${o}, 0.0);` : `  o${o} = r${o};`);
-  s.push('}');
-  return { src: s.join('\n'), inputs, outputs };
+  s.push(a ? `  oF = max(r, 0.0) + ${vec4(a, o * 4)}*min(r, 0.0);` : '  oF = r;', '}');
+  return s.join('\n');
 }
 
 export function srShaders(model: SrModel): SrShaders {
@@ -72,7 +65,7 @@ export function srShaders(model: SrModel): SrShaders {
   for (let k = 0; k < model.middle + 2; k++) {
     const inCh = k === 0 ? 1 : C, outCh = k === model.middle + 1 ? 4 : C;
     const w = take(outCh * inCh * 9), b = take(outCh), a = k === model.middle + 1 ? null : take(outCh);
-    layers.push(layerShader(w, b, a, inCh, outCh));
+    layers.push({ inputs: inCh === 1 ? 1 : inCh / 4, passes: Array.from({ length: outCh / 4 }, (_, o) => passShader(w, b, a, inCh, o)) });
   }
   if (off !== data.length) throw new Error('Upscaler weights do not match the network');
   return { layers };

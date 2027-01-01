@@ -14,7 +14,7 @@ import { srShaders, FRAG_SR_JOIN } from '../../../src/render/sr';
 import { SR_MODEL } from '../../../src/render/srweights';
 export const all: Record<string, string> = { sr_join: FRAG_SR_JOIN };
 for (const [k, v] of Object.entries(S)) if (typeof v === 'string' && v.includes('#version')) all[k.toLowerCase()] = v;
-srShaders(SR_MODEL).layers.forEach((l, i) => { all['sr_layer' + i] = l.src; });
+srShaders(SR_MODEL).layers.forEach((l, i) => l.passes.forEach((src, o) => { all['sr_layer' + i + '_' + o] = src; }));
 `);
 execSync(`npx rolldown "${join(out, 'shaders-entry.ts')}" --file "${join(out, 'shaders.mjs')}" --format esm`, { stdio: 'inherit' });
 const { all } = await import(pathToFileURL(join(out, 'shaders.mjs')).href);

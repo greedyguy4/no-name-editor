@@ -26,8 +26,6 @@ export interface GPULayer {
 
 interface Prog { p: WebGLProgram; loc: Map<string, WebGLUniformLocation>; ty: Map<string, number> }
 interface Target { tex: WebGLTexture; fbo: WebGLFramebuffer; w: number; h: number }
-/** Several same-sized float textures written by one pass: the feature maps of one network layer. */
-interface Multi { tex: WebGLTexture[]; fbo: WebGLFramebuffer; w: number; h: number; stamp: number }
 interface TexEntry { t: WebGLTexture; w: number; h: number; hasMip: boolean; minMip: boolean; stamp: number }
 /** Temporal history for one enhanced layer: the last two denoised frames at source size. */
 interface EnhState { a: Target; b: Target; idx: number; t: number; w: number; h: number; hasCur: boolean; hasPrev: boolean; stamp: number }
@@ -75,10 +73,9 @@ export class Compositor {
   private wantFloat: boolean;
   private enhP: Record<'nzt' | 'nzr' | 'deb' | 'den' | 'up' | 'blur' | 'down' | 'gauss' | 'fin', Prog> | null = null;
   private enhFailed = false;
-  private srP: { p: Prog; inputs: number; outputs: number }[] | null = null;
+  private srP: { inputs: number; passes: Prog[] }[] | null = null;
   private srJoin: Prog | null = null;
   private srFailed = false;                      // the network didn't compile here: the ordinary upscaler is used instead
-  private srT = new Map<string, Multi>();        // the network's feature maps, by role
   private srStamp = 0;                           // last frame the network ran
   private enhT = new Map<string, Target>();      // scratch targets for the enhance passes, by role
   private enhS = new Map<string, EnhState>();    // temporal history per enhanced layer
@@ -258,30 +255,8 @@ export class Compositor {
   }
 
   // --------------------------------------------------------- neural upscaler
-  private multi(role: string, w: number, h: number, n: number): Multi {
-    const gl = this.gl;
-    let m = this.srT.get(role);
-    if (!m || m.w !== w || m.h !== h || m.tex.length !== n) {
-      if (m) this.freeMulti(m);
-      const fbo = gl.createFramebuffer()!;
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      const tex = Array.from({ length: n }, (_, i) => {
-        const t = this.mkTex2D(w, h, gl.RGBA16F, new Uint8Array(0));
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0);
-        return t;
-      });
-      gl.drawBuffers(tex.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
-      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('Framebuffer incomplete');
-      m = { tex, fbo, w, h, stamp: 0 };
-      this.srT.set(role, m);
-    }
-    return m;
-  }
-  private freeMulti(m: Multi) { for (const t of m.tex) this.gl.deleteTexture(t); this.gl.deleteFramebuffer(m.fbo); }
   private dropSr() {
-    for (const m of this.srT.values()) this.freeMulti(m);
-    this.srT.clear();
-    for (const k of ['sr1', 'sr2']) { this.freeTarget(this.enhT.get(k)); this.enhT.delete(k); }
+    for (const [k, t] of this.enhT) if (k.startsWith('sr')) { this.freeTarget(t); this.enhT.delete(k); }
     this.srStamp = 0;
   }
 
@@ -291,28 +266,29 @@ export class Compositor {
     const gl = this.gl;
     try {
       const layers = this.srP ??= srShaders(SR_MODEL).layers
-        .map(l => ({ p: this.program(VERT_FULL, l.src), inputs: l.inputs, outputs: l.outputs }));
+        .map(l => ({ inputs: l.inputs, passes: l.passes.map(src => this.program(VERT_FULL, src)) }));
       const join = this.srJoin ??= this.program(VERT_FULL, FRAG_SR_JOIN);
       const { w, h } = src;
-      const bindIn = (pr: Prog, names: string[], tex: WebGLTexture[]) =>
+      const pass = (pr: Prog, dst: Target, names: string[], tex: WebGLTexture[]) => {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo); gl.viewport(0, 0, dst.w, dst.h);
+        gl.useProgram(pr.p);
         names.forEach((name, i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, tex[i]); this.setU(pr, name, i); });
+        return () => { this.drawQuad(); gl.activeTexture(gl.TEXTURE0); };
+      };
       let feat = [src.tex];
-      for (let k = 0; k < layers.length; k++) {
-        const L = layers[k];
-        const dst = this.multi(`${role}${k === layers.length - 1 ? 'r' : k & 1 ? 'b' : 'a'}`, w, h, L.outputs);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo); gl.viewport(0, 0, w, h);
-        gl.useProgram(L.p.p);
-        bindIn(L.p, Array.from({ length: L.inputs }, (_, i) => 'uX' + i), feat);
-        this.drawQuad();
-        feat = dst.tex;
-      }
+      layers.forEach((L, k) => {
+        const set = k === layers.length - 1 ? 'r' : k & 1 ? 'b' : 'a';           // two sets of feature maps, used in turn
+        const names = Array.from({ length: L.inputs }, (_, i) => 'uX' + i);
+        feat = L.passes.map((pr, o) => {
+          const dst = this.scratch(role + set + o, w, h, true);                  // made before the inputs are bound
+          pass(pr, dst, names, feat)();
+          return dst.tex;
+        });
+      });
       const out = this.scratch(role, w * 2, h * 2);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, out.fbo); gl.viewport(0, 0, out.w, out.h);
-      gl.useProgram(join.p);
-      bindIn(join, ['uTex', 'uRes'], [src.tex, feat[0]]);
+      const draw = pass(join, out, ['uTex', 'uRes'], [src.tex, feat[0]]);
       this.setU(join, 'uAmt', amt);
-      this.drawQuad();
-      gl.activeTexture(gl.TEXTURE0);
+      draw();
       this.srStamp = this.frame;
       return { tex: out.tex, w: out.w, h: out.h };
     } catch (err) {
