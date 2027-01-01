@@ -78,6 +78,56 @@ const CASES: Case[] = [
   { name: 'preview-8bit', lr: 2, scale: 2, values: { scale: 2, den: 0.3, tmp: 0.3, deb: 0.2, ban: 0.1, tex: 0.4, det: 0.2 }, float: false, network: true },
 ];
 
+/** What the GPU really does with the things the network relies on. */
+function probeGpu() {
+  const gl = document.createElement('canvas').getContext('webgl2')!;
+  gl.getExtension('EXT_color_buffer_float');
+  const p = (t: number) => { const f = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, t)!; return [f.rangeMin, f.rangeMax, f.precision]; };
+  const prog = (fs: string) => {
+    const pr = gl.createProgram()!;
+    for (const [type, src] of [[gl.VERTEX_SHADER, '#version 300 es\nvoid main(){ gl_Position = vec4(vec2((gl_VertexID << 1) & 2, gl_VertexID & 2)*2.0 - 1.0, 0.0, 1.0); }'], [gl.FRAGMENT_SHADER, fs]] as const) {
+      const s = gl.createShader(type)!; gl.shaderSource(s, src); gl.compileShader(s); gl.attachShader(pr, s);
+    }
+    gl.linkProgram(pr); return pr;
+  };
+  const targets = (n: number) => {
+    const fbo = gl.createFramebuffer()!; gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    const tex = Array.from({ length: n }, (_, i) => {
+      const t = gl.createTexture()!; gl.bindTexture(gl.TEXTURE_2D, t); gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA16F, 4, 4);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0); return t;
+    });
+    gl.drawBuffers(tex.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+    return { fbo, tex };
+  };
+  const read = (n: number) => Array.from({ length: n }, (_, i) => { gl.readBuffer(gl.COLOR_ATTACHMENT0 + i); const a = new Float32Array(4); gl.readPixels(1, 2, 1, 1, gl.RGBA, gl.FLOAT, a); return Array.from(a, v => +v.toFixed(3)); });
+  const head = '#version 300 es\nprecision highp float;\n';
+  const two = targets(2);
+  gl.viewport(0, 0, 4, 4);
+  gl.useProgram(prog(head + 'layout(location=0) out vec4 a; layout(location=1) out vec4 b; void main(){ a = vec4(1.5,-3.0,0.25,100.0); b = vec4(-0.5,2.5,7.0,-100.0); }'));
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const written = read(2);
+  const sample = (decl: string, expr: string) => {
+    const one = targets(1);
+    const pr = prog(head + `uniform ${decl} uA; uniform ${decl} uB; out vec4 o; void main(){ ${expr} }`);
+    gl.useProgram(pr);
+    two.tex.forEach((t, i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, t); gl.uniform1i(gl.getUniformLocation(pr, i ? 'uB' : 'uA'), i); });
+    gl.bindFramebuffer(gl.FRAMEBUFFER, one.fbo); gl.drawArrays(gl.TRIANGLES, 0, 3); gl.activeTexture(gl.TEXTURE0);
+    return read(1)[0];
+  };
+  const mat = 'mat4(1.0,2.0,3.0,4.0, 5.0,6.0,7.0,8.0, 9.0,10.0,11.0,12.0, 13.0,14.0,15.0,16.0)';
+  return {
+    precision: { low: p(gl.LOW_FLOAT), medium: p(gl.MEDIUM_FLOAT), high: p(gl.HIGH_FLOAT) },
+    written,                                                                     // [[1.5,-3,.25,100],[-.5,2.5,7,-100]]
+    readHigh: sample('highp sampler2D', 'o = texelFetch(uA, ivec2(1,2), 0) + texelFetch(uB, ivec2(1,2), 0);'),   // [1,-.5,7.25,0]
+    readDefault: sample('sampler2D', 'o = texelFetch(uA, ivec2(1,2), 0);'),
+    matrix: sample('highp sampler2D', `o = ${mat}*vec4(1.0,0.5,0.25,0.125) + texelFetch(uA, ivec2(0), 0)*0.0 + texelFetch(uB, ivec2(0), 0)*0.0;`),   // [7.375,9.25,11.125,13]
+    prelu: sample('highp sampler2D', 'vec4 r = texelFetch(uA, ivec2(0), 0); o = max(r, 0.0) + vec4(0.1,0.2,0.3,0.4)*min(r, 0.0) + texelFetch(uB, ivec2(0), 0)*0.0;'),   // [1.5,-.6,.25,100]
+    index: sample('highp sampler2D', 'ivec2 q = ivec2(gl_FragCoord.xy); o = vec4(texelFetch(uA, q, 0)[q.x], texelFetch(uB, q, 0)[q.y], 0.0, 0.0);'),   // [-3,7]
+    error: gl.getError(),
+  };
+}
+
 async function main() {
   const probe = document.createElement('canvas').getContext('webgl2');
   const info = probe?.getExtension('WEBGL_debug_renderer_info');
@@ -87,6 +137,7 @@ async function main() {
     floatTargets: !!probe?.getExtension('EXT_color_buffer_float'),
     cases: [],
   };
+  try { result.probe = probeGpu(); } catch (e) { result.probe = String(e); }
   let reference: Record<string, string> = {};
   try { reference = await (await fetch('reference.json')).json(); } catch { /* first run: there is nothing to compare with yet */ }
   const truth = scene();
@@ -122,6 +173,17 @@ async function main() {
       out.enhancerFailed = !!(comp as any).enhFailed;
       out.psnrTruth = +psnr(pixels, rgb(picture(truth, SIZE / W), W, W)).toFixed(2);
       out.png = (comp.canvas as HTMLCanvasElement).toDataURL('image/png');
+      if (cs.network) {                                  // what the network's layers left behind: mean size of each feature map
+        out.features = {};
+        for (const [role, m] of (comp as any).srT as Map<string, { fbo: WebGLFramebuffer; w: number; h: number; tex: unknown[] }>) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, m.fbo);
+          out.features[role] = m.tex.map((_, t) => {
+            gl.readBuffer(gl.COLOR_ATTACHMENT0 + t);
+            const a = new Float32Array(m.w * m.h * 4); gl.readPixels(0, 0, m.w, m.h, gl.RGBA, gl.FLOAT, a);
+            return +(a.reduce((s, v) => s + Math.abs(v), 0) / a.length).toFixed(4);
+          });
+        }
+      }
       if (reference[cs.name]) out.psnrReference = +psnr(pixels, rgb(await image(reference[cs.name]), W, W)).toFixed(2);
       (comp as any).dropSr?.();
     } catch (e) { out.error = String(e); }

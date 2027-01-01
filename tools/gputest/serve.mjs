@@ -26,6 +26,8 @@ function judge(r) {
   if (r.fatal) return ['page crashed: ' + r.fatal];
   console.log('renderer :', r.renderer, '\nbrowser  :', r.ua, '\nfloat targets:', r.floatTargets);
   if (expect && !r.renderer.includes(expect)) bad.push(`renderer is not ${expect}`);
+  console.log('probe    :', JSON.stringify(r.probe));
+  for (const c of r.cases) if (c.features) console.log('features :', c.name, JSON.stringify(c.features));
   console.log('case              first ms  frame ms  PSNR vs truth  PSNR vs reference  network');
   for (const c of r.cases) {
     console.log([c.name.padEnd(17), String(c.firstFrameMs).padStart(8), String(c.frameMs).padStart(9), String(c.psnrTruth).padStart(14),
@@ -52,6 +54,8 @@ const server = createServer((req, res) => {
       writeFileSync(join(out, 'result.json'), JSON.stringify(r, (k, v) => (k === 'png' ? undefined : v), 2));
       const bad = judge(r);
       if (saveReference && !bad.length) writeFileSync(join(here, 'reference.json'), JSON.stringify(Object.fromEntries(r.cases.map(c => [c.name, c.png]))));
+      // the log is the one thing that can always be read back from a build machine
+      if (bad.length) for (const c of r.cases ?? []) if (c.png) console.log('PICTURE', c.name, c.png.split(',')[1]);
       console.log(bad.length ? 'FAILED\n  ' + bad.join('\n  ') : 'PASSED');
       process.exit(bad.length ? 1 : 0);
     });
