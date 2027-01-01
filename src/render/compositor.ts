@@ -1,4 +1,6 @@
 import { VERT_LAYER, VERT_FULL, FRAG_LAYER, FRAG_FAST, FRAG_COPY, FRAG_ENH_NZT, FRAG_ENH_NZR, FRAG_ENH_DEB, FRAG_ENH_DEN, FRAG_ENH_UP, FRAG_ENH_BLUR, FRAG_ENH_DOWN, FRAG_ENH_GAUSS, FRAG_ENH_FIN, genSource } from './shaders';
+import { srShaders, FRAG_SR_JOIN } from './sr';
+import { SR_MODEL } from './srweights';
 
 export type UVal = number | number[];
 
@@ -24,6 +26,8 @@ export interface GPULayer {
 
 interface Prog { p: WebGLProgram; loc: Map<string, WebGLUniformLocation>; ty: Map<string, number> }
 interface Target { tex: WebGLTexture; fbo: WebGLFramebuffer; w: number; h: number }
+/** Several same-sized float textures written by one pass: the feature maps of one network layer. */
+interface Multi { tex: WebGLTexture[]; fbo: WebGLFramebuffer; w: number; h: number; stamp: number }
 interface TexEntry { t: WebGLTexture; w: number; h: number; hasMip: boolean; minMip: boolean; stamp: number }
 /** Temporal history for one enhanced layer: the last two denoised frames at source size. */
 interface EnhState { a: Target; b: Target; idx: number; t: number; w: number; h: number; hasCur: boolean; hasPrev: boolean; stamp: number }
@@ -71,6 +75,11 @@ export class Compositor {
   private wantFloat: boolean;
   private enhP: Record<'nzt' | 'nzr' | 'deb' | 'den' | 'up' | 'blur' | 'down' | 'gauss' | 'fin', Prog> | null = null;
   private enhFailed = false;
+  private srP: { p: Prog; inputs: number; outputs: number }[] | null = null;
+  private srJoin: Prog | null = null;
+  private srFailed = false;                      // the network didn't compile here: the ordinary upscaler is used instead
+  private srT = new Map<string, Multi>();        // the network's feature maps, by role
+  private srStamp = 0;                           // last frame the network ran
   private enhT = new Map<string, Target>();      // scratch targets for the enhance passes, by role
   private enhS = new Map<string, EnhState>();    // temporal history per enhanced layer
   private maxTex = 4096;
@@ -242,9 +251,75 @@ export class Compositor {
   private dropEnh(key: string) { const s = this.enhS.get(key); if (s) { this.freeTarget(s.a); this.freeTarget(s.b); this.enhS.delete(key); } }
 
   private evict() {
+    if (this.srStamp && this.srStamp < this.frame - 90) this.dropSr();
     for (const [k, s] of this.enhS) if (s.stamp < this.frame - 90) this.dropEnh(k);
     if (this.tex.size <= 48) return;
     for (const [k, e] of this.tex) if (e.stamp < this.frame - 90) { this.gl.deleteTexture(e.t); this.tex.delete(k); }
+  }
+
+  // --------------------------------------------------------- neural upscaler
+  private multi(role: string, w: number, h: number, n: number): Multi {
+    const gl = this.gl;
+    let m = this.srT.get(role);
+    if (!m || m.w !== w || m.h !== h || m.tex.length !== n) {
+      if (m) this.freeMulti(m);
+      const fbo = gl.createFramebuffer()!;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      const tex = Array.from({ length: n }, (_, i) => {
+        const t = this.mkTex2D(w, h, gl.RGBA16F, new Uint8Array(0));
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0);
+        return t;
+      });
+      gl.drawBuffers(tex.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('Framebuffer incomplete');
+      m = { tex, fbo, w, h, stamp: 0 };
+      this.srT.set(role, m);
+    }
+    return m;
+  }
+  private freeMulti(m: Multi) { for (const t of m.tex) this.gl.deleteTexture(t); this.gl.deleteFramebuffer(m.fbo); }
+  private dropSr() {
+    for (const m of this.srT.values()) this.freeMulti(m);
+    this.srT.clear();
+    for (const k of ['sr1', 'sr2']) { this.freeTarget(this.enhT.get(k)); this.enhT.delete(k); }
+    this.srStamp = 0;
+  }
+
+  /** Doubles a picture with the network. Returns null where it can't run, and the ordinary upscaler takes over. */
+  private neural(src: { tex: WebGLTexture; w: number; h: number }, role: 'sr1' | 'sr2', amt: number): { tex: WebGLTexture; w: number; h: number } | null {
+    if (this.srFailed) return null;
+    const gl = this.gl;
+    try {
+      const layers = this.srP ??= srShaders(SR_MODEL).layers
+        .map(l => ({ p: this.program(VERT_FULL, l.src), inputs: l.inputs, outputs: l.outputs }));
+      const join = this.srJoin ??= this.program(VERT_FULL, FRAG_SR_JOIN);
+      const { w, h } = src;
+      const bindIn = (pr: Prog, names: string[], tex: WebGLTexture[]) =>
+        names.forEach((name, i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, tex[i]); this.setU(pr, name, i); });
+      let feat = [src.tex];
+      for (let k = 0; k < layers.length; k++) {
+        const L = layers[k];
+        const dst = this.multi(`${role}${k === layers.length - 1 ? 'r' : k & 1 ? 'b' : 'a'}`, w, h, L.outputs);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo); gl.viewport(0, 0, w, h);
+        gl.useProgram(L.p.p);
+        bindIn(L.p, Array.from({ length: L.inputs }, (_, i) => 'uX' + i), feat);
+        this.drawQuad();
+        feat = dst.tex;
+      }
+      const out = this.scratch(role, w * 2, h * 2);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, out.fbo); gl.viewport(0, 0, out.w, out.h);
+      gl.useProgram(join.p);
+      bindIn(join, ['uTex', 'uRes'], [src.tex, feat[0]]);
+      this.setU(join, 'uAmt', amt);
+      this.drawQuad();
+      gl.activeTexture(gl.TEXTURE0);
+      this.srStamp = this.frame;
+      return { tex: out.tex, w: out.w, h: out.h };
+    } catch (err) {
+      console.error('upscaling network', err);
+      this.srFailed = true; this.dropSr(); gl.activeTexture(gl.TEXTURE0);
+      return null;
+    }
   }
 
   // ----------------------------------------------------------------- enhance
@@ -345,12 +420,30 @@ export class Compositor {
       this.drawQuad();
       stage = { tex: dst.tex, w: W0, h: H0 };
     }
+    let grown = 1;                                                      // how much the network already enlarged the picture
     if (up) {
-      const dst = this.scratch('u', ow, oh);
-      bind(dst); use(pr.up, [['uTex', stage.tex]]);
-      this.setU(pr.up, 'uSrc', [W0, H0]); this.setU(pr.up, 'uOut', [ow, oh]); this.setU(pr.up, 'uUps', V.ups);
-      this.drawQuad();
-      stage = { tex: dst.tex, w: ow, h: oh };
+      // From about 1.3x the network doubles the picture, twice for large factors. It needs float textures; without them, or
+      // for very large sources, the filter below does the whole job. The filter also takes the network's result to the exact size.
+      const ai = Math.min(1.5, Math.max(0, (V.ai ?? 1) * amt));
+      const fits = (w: number, h: number) => w * h <= 4_200_000 && 4 * w * h <= 16_777_216 && 2 * Math.max(w, h) <= this.maxTex;
+      if (ai > 0.001 && this.floatOK && s >= 1.3 && fits(W0, H0)) {
+        const once = this.neural(stage, 'sr1', ai);
+        if (once) {
+          stage = once; grown = 2;
+          if (s >= 3 && once.w * once.h <= 2_400_000 && fits(once.w, once.h)) {
+            const twice = this.neural(once, 'sr2', ai);
+            if (twice) { stage = twice; grown = 4; }
+          }
+        }
+        gl.disable(gl.BLEND);
+      }
+      if (stage.w !== ow || stage.h !== oh) {
+        const dst = this.scratch('u', ow, oh);
+        bind(dst); use(pr.up, [['uTex', stage.tex]]);
+        this.setU(pr.up, 'uSrc', [stage.w, stage.h]); this.setU(pr.up, 'uOut', [ow, oh]); this.setU(pr.up, 'uUps', ow > stage.w ? V.ups : 0);
+        this.drawQuad();
+        stage = { tex: dst.tex, w: ow, h: oh };
+      }
     }
     if (needFin) {
       let base: WebGLTexture = this.dummy2d;
@@ -370,7 +463,7 @@ export class Compositor {
       if (tex > 0.001) {
         // Detail pyramid. An enlarged picture has no detail at 1 px, and one that ends up smaller than this stage won't show
         // it, so the pyramid is built at that coarser size: what gets emphasised is texture that exists and can be seen.
-        const step = Math.max(1, (stage.w / W0) * 0.7, Math.min(3, stage.w / W0 / Math.max(show, 1e-3)));
+        const step = Math.max(1, (stage.w / W0 / grown) * 0.7, Math.min(3, stage.w / W0 / Math.max(show, 1e-3)));
         let from = stage.tex;
         for (let i = 0; i < 3; i++) {
           const pw = Math.max(2, Math.round(stage.w / step)), ph = Math.max(2, Math.round(stage.h / step));
@@ -384,7 +477,7 @@ export class Compositor {
       const dst = this.scratch('f', stage.w, stage.h);
       bind(dst);
       use(pr.fin, [['uTex', stage.tex], ['uBase', base], ['uB1', levels[0]], ['uB2', levels[1]], ['uB3', levels[2]], ['uNz', nz]]);
-      this.setU(pr.fin, 'uSigma', sigma); this.setU(pr.fin, 'uDen', den); this.setU(pr.fin, 'uTxt', tex); this.setU(pr.fin, 'uUp', stage.w / W0);
+      this.setU(pr.fin, 'uSigma', sigma); this.setU(pr.fin, 'uDen', den); this.setU(pr.fin, 'uTxt', tex); this.setU(pr.fin, 'uUp', Math.max(1, stage.w / W0 / grown));
       this.setU(pr.fin, 'uDet', det); this.setU(pr.fin, 'uBan', ban); this.setU(pr.fin, 'uDbl', dbl);
       this.setU(pr.fin, 'uClr', clr); this.setU(pr.fin, 'uShd', shd); this.setU(pr.fin, 'uHil', hil);
       this.setU(pr.fin, 'uVib', vib); this.setU(pr.fin, 'uGra', gra);

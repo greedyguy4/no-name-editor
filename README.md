@@ -42,7 +42,9 @@ to be noise, and emphasise the rest.
   are tracked to a fraction of a pixel first (playback and export).
 - **Blocking** and **Banding**: smooth the 8x8 block steps of compressed video and the bands in flat gradients, only where
   the picture is flat, never across texture.
-- **Upscale**: up to 4x, edge-directed along real edges and even elsewhere, so texture isn't smeared into streaks. It never
+- **Upscale**: up to 4x. From about 1.3x a small neural network, trained for this app on real photographs, doubles the
+  picture (twice for large factors) and an edge-aware filter brings it to the exact size. **AI upscaling** sets how strongly
+  the network acts; 0 uses the filter alone, which is also what happens on a GPU without float textures. It never
   goes past the size the clip is shown at, so the preview stays fast and export uses the full output size.
 - **Sharpen**, **Deblur** and **Clarity**: contrast-adaptive sharpening with a halo limit, a stronger deblur for soft footage,
   and local contrast. The sharpeners skip differences that are only noise.
@@ -50,8 +52,9 @@ to be noise, and emphasise the rest.
   skin tones.
 - **Film grain**: optional fine grain for a film look.
 
-It is classical image processing, not a neural network: it cleans, sharpens, enlarges and emphasises the detail that is
-there but does not invent new detail, so very small or badly damaged footage improves a lot without becoming native 4K. The
+Apart from the upscaling network it is classical image processing. Neither part makes up new content: very small or badly
+damaged footage improves a lot without becoming native 4K. How the network was trained, and how to retrain it, is in
+[tools/sr](tools/sr/README.md). The shaders are tested on Windows, Linux and Android by [tools/gputest](tools/gputest/README.md). The
 noise measure is deliberately careful: grain as fine as the noise itself (sand, gravel) can read as either, and it errs towards
 keeping it. If some noise is left over, raise **Noise level** in the Pro fine-tuning. Everything runs locally and needs WebGL 2,
 the same as the rest of the editor.

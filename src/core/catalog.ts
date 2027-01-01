@@ -87,6 +87,7 @@ export const ENHANCE: PDef[] = [
   // simple controls (also shown in Simple mode)
   { ...pct('amt', 'Strength', 0, 1.5, 1), group: 'Overall', simple: true },
   { ...num('scale', 'Upscale', 1, 4, 1, 0.25, '×'), group: 'Resolution', simple: true },
+  { ...pct('ai', 'AI upscaling', 0, 1.5, 1), group: 'Resolution', simple: true },
   { ...pct('den', 'Noise', 0, 1.5, 0.3), group: 'Clean up', simple: true },
   { ...pct('tmp', 'Temporal noise', 0, 1.2, 0.4), group: 'Clean up' },
   { ...pct('deb', 'Blocking', 0, 1.5, 0), group: 'Clean up' },
@@ -132,7 +133,7 @@ export const ENHANCE_PRESETS: EnhancePreset[] = [
 /** Every enhance setting for a preset: anything the preset doesn't name goes to "off" (upscale to 1×). */
 export function enhanceValues(p: Record<string, number>): Record<string, number> {
   const out: Record<string, number> = {};
-  for (const d of ENHANCE) out[d.k] = Math.min(d.max, Math.max(d.min, p[d.k] ?? (d.adv || d.k === 'amt' || d.k === 'scale' ? d.def : 0)));
+  for (const d of ENHANCE) out[d.k] = Math.min(d.max, Math.max(d.min, p[d.k] ?? (d.adv || d.k === 'amt' || d.k === 'scale' || d.k === 'ai' ? d.def : 0)));
   return out;
 }
 

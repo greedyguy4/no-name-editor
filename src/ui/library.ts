@@ -188,7 +188,7 @@ export class Library {
     frag.push(h('div', { class: 'list tight' }, ...ENHANCE_PRESETS.map(pr =>
       h('button', { class: 'row', type: 'button', disabled: !ids.length, title: pr.blurb, onclick: () => applyPreset(pr.id, ids) }, h('span', { class: 'rname' }, pr.name), h('span', { class: 'rdesc' }, pr.blurb)))));
     frag.push(h('div', { class: 'group' }, 'What it can and can\'t do'));
-    frag.push(h('div', { class: 'hint' }, 'It cleans, sharpens and enlarges real detail using advanced image processing on your graphics card. It does not invent detail the way AI upscalers do, so very low-resolution or badly damaged footage improves a lot but will not become native 4K. Upscaling never goes past the size the clip is shown at in your project.'));
+    frag.push(h('div', { class: 'hint' }, 'It runs on your graphics card, offline. Enlarging uses a small AI network that rebuilds edges and fine texture from what is in the picture. It does not make up new things, so very low-resolution or badly damaged footage improves a lot but will not become native 4K. Upscaling never goes past the size the clip is shown at in your project.'));
     this.body.replaceChildren(...frag);
   }
 

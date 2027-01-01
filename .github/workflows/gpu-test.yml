@@ -1,0 +1,94 @@
+name: Enhancer check
+
+# Runs the video enhancer's shaders in the web view each platform uses and compares the pictures with reference outputs.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/render/**'
+      - 'src/core/catalog.ts'
+      - 'tools/gputest/**'
+      - '.github/workflows/gpu-test.yml'
+
+jobs:
+  windows:
+    name: Windows (Edge, Direct3D 11)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - run: npm install --no-save playwright@1.63.0
+        env: { PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' }
+      - name: Run the enhancer in Edge
+        shell: bash
+        run: |
+          node tools/gputest/serve.mjs --expect Direct3D11 & SERVER=$!
+          sleep 8
+          node tools/gputest/chromium.mjs http://localhost:8765/ --channel msedge --angle d3d11-warp
+          wait $SERVER
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: enhancer-windows
+          path: |
+            tools/gputest/out/*.png
+            tools/gputest/out/result.json
+
+  linux:
+    name: Linux (WebKitGTK)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: sudo apt-get update && sudo apt-get install -y gir1.2-webkit2-4.1 python3-gi xvfb libgl1-mesa-dri glslang-tools
+      - run: npm ci
+      - name: Validate the shaders for mobile GPUs (GLSL ES 3.00)
+        run: node tools/gputest/validate.mjs
+      - name: Run the enhancer in WebKitGTK
+        run: |
+          node tools/gputest/serve.mjs & SERVER=$!
+          sleep 8
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a /usr/bin/python3 tools/gputest/webkitgtk.py http://localhost:8765/ 540 &
+          wait $SERVER
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: enhancer-linux
+          path: |
+            tools/gputest/out/*.png
+            tools/gputest/out/result.json
+
+  android:
+    name: Android (System WebView, emulator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npm ci
+      - name: Allow hardware virtualisation
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Run the enhancer in the Android WebView
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash tools/gputest/android.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: enhancer-android
+          path: |
+            tools/gputest/out/*.png
+            tools/gputest/out/result.json
